@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <title>MS Rewards Auto Farmer</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <div class="container">
+    <header class="header">
+      <div class="logo-box">
+        <img src="icons/icon48.png" alt="Logo" class="logo-img">
+        <div>
+          <h1 class="title">MS Rewards Farmer</h1>
+          <span class="sub-title">Cày điểm cả PC & Mobile (60/60)</span>
+        </div>
+      </div>
+
+      <!-- Navigation Tabs -->
+      <nav class="nav-tabs">
+        <button id="tabDashboard" class="tab-btn active">⚡ Điều khiển</button>
+        <button id="tabHistory" class="tab-btn">📜 Lịch sử & Báo cáo</button>
+      </nav>
+    </header>
+
+    <!-- TAB 1: DASHBOARD -->
+    <main id="viewDashboard" class="tab-content active">
+      <div class="status-card">
+        <div class="status-header">
+          <span class="status-dot" id="statusDot"></span>
+          <span class="status-label">Trạng thái:</span>
+        </div>
+        <div class="status-text" id="statusText">Đang tải...</div>
+      </div>
+
+      <!-- Chế độ tìm kiếm (PC / Mobile / Cả hai) -->
+      <div class="mode-selector">
+        <label class="mode-label">Chế độ cày điểm:</label>
+        <div class="mode-buttons">
+          <button type="button" class="mode-btn active" data-mode="both">⚡ Cả hai (150đ)</button>
+          <button type="button" class="mode-btn" data-mode="mobile">📱 Mobile (60đ)</button>
+          <button type="button" class="mode-btn" data-mode="pc">💻 PC (90đ)</button>
+        </div>
+      </div>
+
+      <div class="stats-grid">
+        <div class="stat-box">
+          <span class="stat-title">Điểm hiện tại</span>
+          <span class="stat-value text-green" id="currentPoints">-</span>
+        </div>
+        <div class="stat-box">
+          <span class="stat-title">Điểm đã cày</span>
+          <span class="stat-value text-yellow" id="earnedPoints">+0</span>
+        </div>
+        <div class="stat-box">
+          <span class="stat-title">Lượt tìm kiếm</span>
+          <span class="stat-value text-cyan" id="totalSearches">0</span>
+        </div>
+      </div>
+
+      <div class="settings-box">
+        <label for="delayInput" class="setting-label">Thời gian chờ (khuyên dùng 5s):</label>
+        <input type="number" id="delayInput" class="setting-input" value="5" min="2" max="15">
+      </div>
+
+      <div class="actions">
+        <button id="startBtn" class="btn btn-start">
+          <span>▶</span> Bắt đầu cày điểm
+        </button>
+        <button id="stopBtn" class="btn btn-stop" disabled>
+          <span>⏹</span> Dừng lại
+        </button>
+      </div>
+
+      <div style="margin-bottom: 12px;">
+        <button id="openReportBtn" class="btn btn-secondary" style="width: 100%; border-color: #a6e3a1; color: #a6e3a1;">
+          📄 Xem trang báo cáo HTML
+        </button>
+      </div>
+
+      <footer class="footer">
+        <button id="resetBtn" class="btn-link">Reset phiên hiện tại</button>
+        <span class="divider">•</span>
+        <a href="https://rewards.bing.com/pointsbreakdown" target="_blank" class="btn-link">Xem bảng điểm</a>
+      </footer>
+    </main>
+
+    <!-- TAB 2: HISTORY & REPORT -->
+    <main id="viewHistory" class="tab-content">
+      <!-- Daily Summary Card -->
+      <div class="summary-card">
+        <div class="summary-title">📊 Báo cáo ngày hôm nay (<span id="summaryDate">Hôm nay</span>)</div>
+        <div class="summary-stats">
+          <div>Điểm kiếm được: <b id="summaryEarned" class="text-green">+0</b></div>
+          <div>Tổng lượt search: <b id="summarySearches" class="text-cyan">0</b></div>
+        </div>
+      </div>
+
+      <!-- Log List Header -->
+      <div class="logs-header">
+        <button id="openReportBtn2" class="btn-clear" style="color: #a6e3a1; font-weight: 600;">📄 Mở báo cáo toàn màn hình</button>
+        <button id="clearLogsBtn" class="btn-clear">Xóa lịch sử</button>
+      </div>
+
+      <!-- Scrollable Logs List -->
+      <div class="logs-list" id="logsList">
+        <div class="empty-logs">Chưa có lịch sử tìm kiếm nào được lưu.</div>
+      </div>
+    </main>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

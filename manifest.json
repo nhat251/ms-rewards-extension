@@ -1,0 +1,32 @@
+{
+  "manifest_version": 3,
+  "name": "MS Rewards Auto Farmer",
+  "version": "1.2.0",
+  "description": "Tự động tìm kiếm Bing cày điểm Microsoft Rewards (hỗ trợ cả PC & Mobile), kiểm tra tăng điểm và dừng khi chạm giới hạn.",
+  "permissions": [
+    "tabs",
+    "storage",
+    "scripting",
+    "declarativeNetRequestWithHostAccess"
+  ],
+  "host_permissions": [
+    "https://www.bing.com/*",
+    "https://*.bing.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}
