@@ -15,9 +15,6 @@ document.addEventListener("DOMContentLoaded", () => {
   const startBtn = document.getElementById("startBtn");
   const stopBtn = document.getElementById("stopBtn");
   const openReportBtn = document.getElementById("openReportBtn");
-  const modeButtons = document.querySelectorAll(".mode-btn");
-
-  let selectedMode = "both";
 
   // History elements
   const summaryDate = document.getElementById("summaryDate");
@@ -26,26 +23,6 @@ document.addEventListener("DOMContentLoaded", () => {
   const logsList = document.getElementById("logsList");
   const clearLogsBtn = document.getElementById("clearLogsBtn");
   const openReportBtn2 = document.getElementById("openReportBtn2");
-
-  // Mode button click
-  modeButtons.forEach((btn) => {
-    btn.addEventListener("click", () => {
-      modeButtons.forEach((b) => b.classList.remove("active"));
-      btn.classList.add("active");
-      selectedMode = btn.getAttribute("data-mode");
-      chrome.storage.local.set({ selectedMode: selectedMode });
-    });
-  });
-
-  // Load saved mode
-  chrome.storage.local.get(["selectedMode"], (data) => {
-    if (data.selectedMode) {
-      selectedMode = data.selectedMode;
-      modeButtons.forEach((b) => {
-        b.classList.toggle("active", b.getAttribute("data-mode") === selectedMode);
-      });
-    }
-  });
 
   // Mở trang báo cáo HTML trực tiếp trên tab mới
   function openReportPage() {
@@ -103,12 +80,10 @@ document.addEventListener("DOMContentLoaded", () => {
       startBtn.disabled = true;
       stopBtn.disabled = false;
       delayInput.disabled = true;
-      modeButtons.forEach((b) => (b.disabled = true));
     } else {
       delayInput.disabled = false;
       startBtn.disabled = false;
       stopBtn.disabled = true;
-      modeButtons.forEach((b) => (b.disabled = false));
 
       if (state.statusMessage && state.statusMessage.includes("GIỚI HẠN")) {
         statusDot.className = "status-dot active";
@@ -198,7 +173,7 @@ document.addEventListener("DOMContentLoaded", () => {
     statusText.innerText = "Đang khởi động...";
     statusDot.className = "status-dot active";
 
-    chrome.runtime.sendMessage({ action: "START", delaySeconds: delay, mode: selectedMode }, () => {
+    chrome.runtime.sendMessage({ action: "START", delaySeconds: delay }, () => {
       fetchState();
     });
   });

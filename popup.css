@@ -89,7 +89,7 @@ body {
   border: 1px solid #313244;
   border-radius: 8px;
   padding: 10px 12px;
-  margin-bottom: 10px;
+  margin-bottom: 12px;
 }
 
 .status-header {
@@ -131,54 +131,12 @@ body {
   word-break: break-word;
 }
 
-/* Mode Selector */
-.mode-selector {
-  margin-bottom: 10px;
-}
-
-.mode-label {
-  display: block;
-  font-size: 11px;
-  color: #a6adc8;
-  margin-bottom: 5px;
-}
-
-.mode-buttons {
-  display: flex;
-  gap: 5px;
-}
-
-.mode-btn {
-  flex: 1;
-  padding: 6px 4px;
-  background-color: #1e1e2e;
-  border: 1px solid #313244;
-  color: #a6adc8;
-  font-size: 11px;
-  font-weight: 600;
-  border-radius: 6px;
-  cursor: pointer;
-  transition: all 0.2s ease;
-  white-space: nowrap;
-}
-
-.mode-btn:hover {
-  background-color: #313244;
-  color: #cdd6f4;
-}
-
-.mode-btn.active {
-  background-color: rgba(0, 120, 212, 0.25);
-  border-color: #0078d4;
-  color: #89b4fa;
-}
-
 /* Stats Grid */
 .stats-grid {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
   gap: 8px;
-  margin-bottom: 10px;
+  margin-bottom: 12px;
 }
 
 .stat-box {
@@ -213,7 +171,7 @@ body {
   border: 1px solid #313244;
   border-radius: 8px;
   padding: 8px 12px;
-  margin-bottom: 12px;
+  margin-bottom: 14px;
 }
 
 .setting-label {
@@ -237,7 +195,7 @@ body {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  margin-bottom: 10px;
+  margin-bottom: 12px;
 }
 
 .btn {
