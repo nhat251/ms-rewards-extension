@@ -2,8 +2,6 @@
 
 Tiện ích mở rộng (Manifest V3) chuẩn Microsoft Edge và Chromium giúp tự động tìm kiếm Bing cày điểm Microsoft Rewards PC (90 điểm + 12 điểm Edge bonus), kiểm tra tăng điểm chính xác và tự động dừng khi đạt giới hạn ngày.
 
-*(Điểm Mobile 60/60 được cày trực tiếp trên iPhone qua Apple Shortcuts để đảm bảo 100% phần cứng di động thật không bị Microsoft chặn).*
-
 ## Tính năng nổi bật
 
 - 💻 **PC Search (90đ + 12đ):** Tự động nhập từ khóa vào ô tìm kiếm và submit form thật để sinh mã phiên `cvid` và `form=QBLH`.
