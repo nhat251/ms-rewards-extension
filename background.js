@@ -1,6 +1,6 @@
-// MS Rewards Auto Farmer - Service Worker (PC Search Edition)
 let isRunning = false;
 let searchTabId = null;
+let searchWindowId = null;
 let currentPoints = 0;
 let startPoints = 0;
 let earnedPoints = 0;
@@ -8,10 +8,16 @@ let totalSearches = 0;
 let stagnantCount = 0;
 let statusMessage = "Sẵn sàng";
 let delaySeconds = 5;
+let currentMode = "both";
 
 let sessionStartTime = null;
 let currentSessionLogs = [];
 let reportOpened = false;
+
+const MOBILE_UA_RULE_ID = 1001;
+const MOBILE_SCRIPT_ID = "mobile-spoof";
+const MOBILE_USER_AGENT =
+  "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 EdgA/131.0.2903.87";
 
 const baseKeywords = [
   "thời tiết hôm nay", "tin tức mới nhất", "công nghệ trí tuệ nhân tạo", "lập trình python cơ bản",
@@ -30,7 +36,7 @@ function getRandomQuery() {
   return `${word} ${salt}`;
 }
 
-const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function saveState() {
   chrome.storage.local.set({
@@ -39,7 +45,8 @@ function saveState() {
     earnedPoints,
     totalSearches,
     statusMessage,
-    delaySeconds
+    delaySeconds,
+    currentMode
   });
 }
 
@@ -55,32 +62,100 @@ function updateBadge() {
   }
 }
 
-// Lưu lịch sử từng lượt tìm kiếm vào storage
-async function addLogEntry(query, before, after, diff, status) {
+async function enableMobileEmulation(tabId) {
+  await chrome.declarativeNetRequest.updateSessionRules({
+    removeRuleIds: [MOBILE_UA_RULE_ID],
+    addRules: [
+      {
+        id: MOBILE_UA_RULE_ID,
+        priority: 1,
+        action: {
+          type: "modifyHeaders",
+          requestHeaders: [
+            { header: "User-Agent", operation: "set", value: MOBILE_USER_AGENT },
+            {
+              header: "sec-ch-ua",
+              operation: "set",
+              value: '"Microsoft Edge";v="131", "Chromium";v="131", "Not_A Brand";v="24"'
+            },
+            { header: "sec-ch-ua-mobile", operation: "set", value: "?1" },
+            { header: "sec-ch-ua-platform", operation: "set", value: '"Android"' },
+            { header: "sec-ch-ua-platform-version", operation: "set", value: '"14.0.0"' },
+            { header: "sec-ch-ua-model", operation: "set", value: '"Pixel 8"' }
+          ]
+        },
+        condition: {
+          tabIds: [tabId],
+          urlFilter: "||bing.com",
+          resourceTypes: ["main_frame", "sub_frame", "xmlhttprequest", "script", "other"]
+        }
+      }
+    ]
+  });
+
+  await chrome.scripting.unregisterContentScripts({ ids: [MOBILE_SCRIPT_ID] }).catch(() => {});
+  await chrome.scripting.registerContentScripts([
+    {
+      id: MOBILE_SCRIPT_ID,
+      matches: ["https://*.bing.com/*"],
+      js: ["mobile-spoof.js"],
+      runAt: "document_start",
+      world: "MAIN"
+    }
+  ]);
+}
+
+async function clearMobileEmulation() {
+  await chrome.declarativeNetRequest
+    .updateSessionRules({ removeRuleIds: [MOBILE_UA_RULE_ID] })
+    .catch(() => {});
+  await chrome.scripting.unregisterContentScripts({ ids: [MOBILE_SCRIPT_ID] }).catch(() => {});
+}
+
+async function closeSearchTarget() {
+  if (searchWindowId !== null) {
+    try {
+      await chrome.windows.remove(searchWindowId);
+    } catch {}
+    searchWindowId = null;
+    searchTabId = null;
+    return;
+  }
+
+  if (searchTabId !== null) {
+    try {
+      await chrome.tabs.remove(searchTabId);
+    } catch {}
+    searchTabId = null;
+  }
+}
+
+async function addLogEntry(query, before, after, diff, status, modeLabel) {
   try {
     const now = new Date();
-    const timeStr = now.toLocaleTimeString('vi-VN', { hour12: false });
-    const dateStr = now.toLocaleDateString('vi-VN');
+    const timeStr = now.toLocaleTimeString("vi-VN", { hour12: false });
+    const dateStr = now.toLocaleDateString("vi-VN");
 
     const entry = {
       id: Date.now() + Math.random(),
       time: timeStr,
       date: dateStr,
-      query: query,
-      before: before,
-      after: after,
-      diff: diff,
-      status: status
+      mode: modeLabel,
+      query,
+      before,
+      after,
+      diff,
+      status
     };
 
     currentSessionLogs.unshift(entry);
 
-    const data = await chrome.storage.local.get(['farmingLogs', 'dailySummary']);
-    let logs = data.farmingLogs || [];
+    const data = await chrome.storage.local.get(["farmingLogs", "dailySummary"]);
+    const logs = data.farmingLogs || [];
     logs.unshift(entry);
-    if (logs.length > 100) logs = logs.slice(0, 100);
+    if (logs.length > 100) logs.length = 100;
 
-    let summary = data.dailySummary || {};
+    const summary = data.dailySummary || {};
     if (!summary[dateStr]) {
       summary[dateStr] = { earned: 0, searches: 0, date: dateStr };
     }
@@ -99,7 +174,6 @@ async function addLogEntry(query, before, after, diff, status) {
   }
 }
 
-// Lưu báo cáo tổng kết phiên và tự động mở trang HTML Report
 async function finishAndOpenReport(isLimitReached) {
   if (reportOpened) return;
   reportOpened = true;
@@ -109,29 +183,22 @@ async function finishAndOpenReport(isLimitReached) {
     const duration = sessionStartTime ? Math.round((endTime - sessionStartTime) / 1000) : 0;
 
     const report = {
-      startTime: sessionStartTime ? new Date(sessionStartTime).toLocaleTimeString('vi-VN') : '',
-      endTime: new Date(endTime).toLocaleTimeString('vi-VN'),
-      endDate: new Date(endTime).toLocaleDateString('vi-VN'),
+      startTime: sessionStartTime ? new Date(sessionStartTime).toLocaleTimeString("vi-VN") : "",
+      endTime: new Date(endTime).toLocaleTimeString("vi-VN"),
+      endDate: new Date(endTime).toLocaleDateString("vi-VN"),
       durationSeconds: duration,
-      startPoints: startPoints,
+      startPoints,
       endPoints: currentPoints,
-      earnedPoints: earnedPoints,
-      totalSearches: totalSearches,
+      earnedPoints,
+      totalSearches,
+      mode: currentMode,
       isLimit: isLimitReached,
       logs: currentSessionLogs
     };
 
     await chrome.storage.local.set({ lastSessionReport: report });
+    await closeSearchTarget();
 
-    // Đóng tab tìm kiếm Bing
-    if (searchTabId) {
-      try {
-        await chrome.tabs.remove(searchTabId);
-      } catch (e) {}
-      searchTabId = null;
-    }
-
-    // Tự động mở trang HTML Report
     await chrome.tabs.create({
       url: chrome.runtime.getURL("report.html"),
       active: true
@@ -141,98 +208,112 @@ async function finishAndOpenReport(isLimitReached) {
   }
 }
 
-// Điền từ khóa vào ô tìm kiếm và bấm nút Search thật trên trang Bing
 async function triggerRealSearch(tabId, queryText) {
   try {
     const results = await chrome.scripting.executeScript({
-      target: { tabId: tabId },
+      target: { tabId },
       args: [queryText],
       func: (text) => {
-        const input = document.getElementById('sb_form_q') || 
-                      document.querySelector('textarea[name="q"]') || 
-                      document.querySelector('input[name="q"]') ||
-                      document.querySelector('input[type="search"]');
-        const form = document.getElementById('sb_form') || (input ? input.closest('form') : null);
+        window.scrollTo(0, 0);
 
-        if (input && form) {
-          input.focus();
-          input.value = text;
-          input.dispatchEvent(new Event('focus', { bubbles: true }));
-          input.dispatchEvent(new Event('input', { bubbles: true }));
-          input.dispatchEvent(new Event('change', { bubbles: true }));
+        const input =
+          document.getElementById("sb_form_q") ||
+          document.querySelector('textarea[name="q"]') ||
+          document.querySelector('input[name="q"]') ||
+          document.querySelector('input[type="search"]');
+        const form = document.getElementById("sb_form") || (input ? input.closest("form") : null);
 
-          const btn = document.getElementById('search_icon') || 
-                      document.getElementById('sb_form_go') || 
-                      form.querySelector('label[for="sb_form_go"]') ||
-                      form.querySelector('input[type="submit"]') ||
-                      form.querySelector('button[type="submit"]');
+        if (!input || !form) return false;
 
-          if (btn) {
-            btn.click();
-          } else {
-            form.submit();
-          }
-          return true;
+        input.focus();
+        input.value = text;
+        input.dispatchEvent(new Event("focus", { bubbles: true }));
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+        input.dispatchEvent(new Event("change", { bubbles: true }));
+
+        const btn =
+          document.getElementById("search_icon") ||
+          document.getElementById("sb_form_go") ||
+          form.querySelector('label[for="sb_form_go"]') ||
+          form.querySelector('input[type="submit"]') ||
+          form.querySelector('button[type="submit"]');
+
+        if (btn) {
+          btn.click();
+        } else {
+          form.submit();
         }
-        return false;
+        return true;
       }
     });
     return results && results[0] && results[0].result === true;
-  } catch (err) {
+  } catch {
     return false;
   }
 }
 
-// Đọc điểm tài khoản
 async function getTabPoints(tabId) {
   try {
     const results = await chrome.scripting.executeScript({
-      target: { tabId: tabId },
+      target: { tabId },
       func: async () => {
-        // 1. Quét DOM
+        try {
+          const res = await fetch("/rewards/panelflyout/getuserinfo?_t=" + Date.now(), {
+            credentials: "include",
+            cache: "no-store",
+            headers: { Accept: "application/json, text/plain, */*" }
+          });
+          if (res.ok) {
+            const data = await res.json();
+            if (data && data.userInfo && typeof data.userInfo.balance === "number") {
+              return data.userInfo.balance;
+            }
+            if (data && data.userStatus && typeof data.userStatus.availablePoints === "number") {
+              return data.userStatus.availablePoints;
+            }
+            if (data && typeof data.balance === "number") {
+              return data.balance;
+            }
+          }
+        } catch {}
+
+        try {
+          const widget = document.querySelector("#rh_rwm, [data-rewards-widget]");
+          const dc = widget?.getAttribute("data-content");
+          if (dc) {
+            const parsed = JSON.parse(atob(dc));
+            if (parsed && typeof parsed.balance === "number") {
+              return parsed.balance;
+            }
+          }
+        } catch {}
+
         const selectors = [
-          '#id_rc',
-          '#fly_id_rc',
-          '#id_rh #id_rc',
-          '#id_rh',
-          '#rh_meter',
-          '.rh_meter',
-          'a.id_button#id_rh',
-          '[data-rewardspoints]'
+          "#id_rc",
+          "#fly_id_rc",
+          "#id_rh #id_rc",
+          "#id_rh",
+          "a.id_button#id_rh",
+          "[data-rewardspoints]"
         ];
 
         for (const sel of selectors) {
           const el = document.querySelector(sel);
           if (el) {
-            const text = (el.innerText || el.textContent || el.getAttribute('aria-label') || el.title || '').trim();
+            const text = (
+              el.innerText ||
+              el.textContent ||
+              el.getAttribute("aria-label") ||
+              el.title ||
+              ""
+            ).trim();
             const match = text.match(/\d[\d,.]*/);
             if (match) {
-              const num = parseInt(match[0].replace(/[,.]/g, ''), 10);
+              const num = parseInt(match[0].replace(/[,.]/g, ""), 10);
               if (!isNaN(num) && num > 0) return num;
             }
           }
         }
-
-        // 2. Fetch API nội bộ của Bing chống cache
-        try {
-          const res = await fetch('/rewards/panelflyout/getuserinfo?_t=' + Date.now(), {
-            credentials: 'include',
-            cache: 'no-store',
-            headers: { 'Accept': 'application/json, text/plain, */*' }
-          });
-          if (res.ok) {
-            const data = await res.json();
-            if (data && data.userInfo && typeof data.userInfo.balance === 'number') {
-              return data.userInfo.balance;
-            }
-            if (data && data.userStatus && typeof data.userStatus.availablePoints === 'number') {
-              return data.userStatus.availablePoints;
-            }
-            if (data && typeof data.balance === 'number') {
-              return data.balance;
-            }
-          }
-        } catch (e) {}
 
         return null;
       }
@@ -241,73 +322,103 @@ async function getTabPoints(tabId) {
     if (results && results[0] && results[0].result !== null) {
       return results[0].result;
     }
-  } catch (err) {}
+  } catch {}
   return null;
 }
 
-// Cuộn nhẹ mô phỏng người dùng
 async function simulateEngagement(tabId) {
   try {
     await chrome.scripting.executeScript({
-      target: { tabId: tabId },
+      target: { tabId },
       func: () => {
         try {
-          window.scrollBy({ top: 180, behavior: 'smooth' });
+          window.scrollBy({ top: 180, behavior: "smooth" });
           setTimeout(() => {
-            window.scrollBy({ top: -90, behavior: 'smooth' });
+            window.scrollBy({ top: -90, behavior: "smooth" });
           }, 350);
-        } catch (e) {}
+        } catch {}
       }
     });
-  } catch (e) {}
+  } catch {}
 }
 
 function waitForTabComplete(tabId, timeoutMs = 15000) {
   return new Promise((resolve) => {
     let timeoutId;
-    const listener = (updatedTabId, changeInfo) => {
-      if (updatedTabId === tabId && changeInfo.status === 'complete') {
-        chrome.tabs.onUpdated.removeListener(listener);
-        clearTimeout(timeoutId);
+    const cleanup = () => {
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+      chrome.tabs.onRemoved.removeListener(onRemoved);
+      clearTimeout(timeoutId);
+    };
+    const onUpdated = (updatedTabId, changeInfo) => {
+      if (updatedTabId === tabId && changeInfo.status === "complete") {
+        cleanup();
         resolve(true);
       }
     };
-    chrome.tabs.onUpdated.addListener(listener);
+    const onRemoved = (removedTabId) => {
+      if (removedTabId === tabId) {
+        cleanup();
+        resolve(false);
+      }
+    };
+    chrome.tabs.onUpdated.addListener(onUpdated);
+    chrome.tabs.onRemoved.addListener(onRemoved);
     timeoutId = setTimeout(() => {
-      chrome.tabs.onUpdated.removeListener(listener);
+      cleanup();
       resolve(false);
     }, timeoutMs);
   });
 }
 
-async function startFarmingLoop() {
-  if (isRunning) return;
-  isRunning = true;
-  reportOpened = false;
-  sessionStartTime = Date.now();
-  currentSessionLogs = [];
-  startPoints = 0;
-  statusMessage = "Đang mở trang Bing...";
-  saveState();
-  updateBadge();
+async function createSearchTarget(isMobileMode) {
+  if (isMobileMode) {
+    const win = await chrome.windows.create({
+      url: "about:blank",
+      type: "popup",
+      width: 412,
+      height: 915,
+      focused: true
+    });
+    searchWindowId = win.id;
+    searchTabId = win.tabs[0].id;
+    await enableMobileEmulation(searchTabId);
+    const loadPromise = waitForTabComplete(searchTabId);
+    await chrome.tabs.update(searchTabId, {
+      url: "https://www.bing.com/search?q=microsoft+rewards&form=QBLH"
+    });
+    await loadPromise;
+    return;
+  }
 
+  await clearMobileEmulation();
+  const tab = await chrome.tabs.create({
+    url: "https://www.bing.com",
+    active: true
+  });
+  searchWindowId = null;
+  searchTabId = tab.id;
+  await waitForTabComplete(searchTabId);
+}
+
+async function runSearchPhase(modeLabel, isMobileMode, startPointsRef) {
   let reachedLimit = false;
+  let aborted = false;
+
+  statusMessage = `[${modeLabel}] Đang mở trang Bing...`;
+  saveState();
 
   try {
-    const tab = await chrome.tabs.create({
-      url: "https://www.bing.com",
-      active: true
-    });
-    searchTabId = tab.id;
-
-    await waitForTabComplete(searchTabId);
+    await createSearchTarget(isMobileMode);
     await sleep(800);
+    if (!isRunning) return { reachedLimit: false, aborted: true };
 
-    statusMessage = "Đang đọc số điểm ban đầu...";
+    statusMessage = `[${modeLabel}] Đang đọc số điểm ban đầu...`;
     saveState();
 
     let initialPoints = null;
     for (let i = 0; i < 20; i++) {
+      if (!isRunning) return { reachedLimit: false, aborted: true };
       await sleep(500);
       initialPoints = await getTabPoints(searchTabId);
       if (initialPoints !== null) break;
@@ -316,13 +427,14 @@ async function startFarmingLoop() {
     if (initialPoints === null) {
       statusMessage = "Không đọc được điểm. Hãy chắc chắn bạn đã đăng nhập Bing!";
       isRunning = false;
-      saveState();
-      updateBadge();
-      return;
+      return { reachedLimit: false, aborted: true };
     }
 
     currentPoints = initialPoints;
-    startPoints = initialPoints;
+    if (!startPointsRef.initialized) {
+      startPoints = initialPoints;
+      startPointsRef.initialized = true;
+    }
     stagnantCount = 0;
     saveState();
 
@@ -330,43 +442,54 @@ async function startFarmingLoop() {
 
     while (isRunning) {
       const query = getRandomQuery();
-      statusMessage = `Đang gõ từ khóa: "${query}"...`;
+      statusMessage = `[${modeLabel}] Đang gõ: "${query}"...`;
       saveState();
 
-      // Gõ từ khóa vào ô tìm kiếm và submit thật
       const loadPromise = waitForTabComplete(searchTabId);
       const searchTriggered = await triggerRealSearch(searchTabId, query);
 
       if (!searchTriggered) {
-        await chrome.tabs.update(searchTabId, { url: `https://www.bing.com/search?q=${encodeURIComponent(query)}&form=QBLH` });
+        await chrome.tabs.update(searchTabId, {
+          url: `https://www.bing.com/search?q=${encodeURIComponent(query)}&form=QBLH`
+        });
       }
 
-      await loadPromise;
-      if (!isRunning) break;
+      const loaded = await loadPromise;
+      if (!isRunning || !loaded) {
+        if (!loaded && isRunning) {
+          statusMessage = `[${modeLabel}] Tab tìm kiếm đã bị đóng.`;
+          aborted = true;
+          isRunning = false;
+        }
+        break;
+      }
 
       totalSearches++;
       saveState();
 
-      // Tương tác cuộn trang
       await sleep(600);
       if (!isRunning) break;
       await simulateEngagement(searchTabId);
 
-      // Chờ 2s để server Microsoft xử lý cộng điểm
-      statusMessage = "Đang chờ server Microsoft cộng điểm...";
+      statusMessage = `[${modeLabel}] Đang chờ server Microsoft cộng điểm...`;
       saveState();
       await sleep(2000);
       if (!isRunning) break;
 
-      // F5 làm mới tab để Bing cập nhật số điểm hiển thị
-      statusMessage = "Đang làm mới điểm...";
+      statusMessage = `[${modeLabel}] Đang làm mới điểm...`;
       saveState();
       const reloadPromise = waitForTabComplete(searchTabId);
       await chrome.tabs.reload(searchTabId, { bypassCache: true });
-      await reloadPromise;
-      if (!isRunning) break;
+      const reloaded = await reloadPromise;
+      if (!isRunning || !reloaded) {
+        if (!reloaded && isRunning) {
+          statusMessage = `[${modeLabel}] Tab tìm kiếm đã bị đóng.`;
+          aborted = true;
+          isRunning = false;
+        }
+        break;
+      }
 
-      // Đọc điểm mới
       let newPoints = null;
       for (let step = 0; step < 12; step++) {
         await sleep(400);
@@ -380,17 +503,16 @@ async function startFarmingLoop() {
 
       if (!isRunning) break;
 
-      // Kiểm tra tăng điểm
       if (newPoints !== null && newPoints > currentPoints) {
         const diff = newPoints - currentPoints;
         earnedPoints += diff;
 
-        await addLogEntry(query, currentPoints, newPoints, diff, 'success');
+        await addLogEntry(query, currentPoints, newPoints, diff, "success", modeLabel);
 
         currentPoints = newPoints;
         stagnantCount = 0;
 
-        statusMessage = `🎉 Tăng +${diff} điểm! Chờ ${delaySeconds}s...`;
+        statusMessage = `[${modeLabel}] 🎉 Tăng +${diff} điểm! Chờ ${delaySeconds}s...`;
         saveState();
         updateBadge();
 
@@ -399,15 +521,21 @@ async function startFarmingLoop() {
         stagnantCount++;
         const isLimit = stagnantCount >= MAX_STAGNANT;
 
-        await addLogEntry(query, currentPoints, newPoints || currentPoints, 0, isLimit ? 'limit' : 'no_increase');
+        await addLogEntry(
+          query,
+          currentPoints,
+          newPoints ?? currentPoints,
+          0,
+          isLimit ? "limit" : "no_increase",
+          modeLabel
+        );
 
-        statusMessage = `Chưa tăng điểm (Thử lại ${stagnantCount}/${MAX_STAGNANT})...`;
+        statusMessage = `[${modeLabel}] Chưa tăng điểm (Thử lại ${stagnantCount}/${MAX_STAGNANT})...`;
         saveState();
 
         if (isLimit) {
           reachedLimit = true;
-          statusMessage = `🎉 ĐÃ ĐẠT GIỚI HẠN ĐIỂM HÔM NAY! (+${earnedPoints} điểm)`;
-          isRunning = false;
+          statusMessage = `[${modeLabel}] 🎉 ĐÃ ĐẠT GIỚI HẠN ${modeLabel.toUpperCase()}!`;
           saveState();
           updateBadge();
           break;
@@ -415,17 +543,67 @@ async function startFarmingLoop() {
         await sleep(4000);
       }
     }
+  } finally {
+    await closeSearchTarget();
+    if (isMobileMode) {
+      await clearMobileEmulation();
+    }
+  }
+
+  return { reachedLimit, aborted };
+}
+
+async function startFarmingLoop() {
+  if (isRunning) return;
+  isRunning = true;
+  reportOpened = false;
+  sessionStartTime = Date.now();
+  currentSessionLogs = [];
+  startPoints = 0;
+  earnedPoints = 0;
+  totalSearches = 0;
+  statusMessage = "Đang khởi động phiên tìm kiếm...";
+  saveState();
+  updateBadge();
+
+  let allReachedLimit = false;
+  const startPointsRef = { initialized: false };
+
+  try {
+    if (currentMode === "pc") {
+      const res = await runSearchPhase("PC", false, startPointsRef);
+      allReachedLimit = res.reachedLimit;
+    } else if (currentMode === "mobile") {
+      const res = await runSearchPhase("Mobile", true, startPointsRef);
+      allReachedLimit = res.reachedLimit;
+    } else {
+      const pcRes = await runSearchPhase("PC", false, startPointsRef);
+      if (isRunning && !pcRes.aborted) {
+        statusMessage = "Đã xong PC! Chuẩn bị chuyển sang Mobile...";
+        saveState();
+        await sleep(3000);
+        if (isRunning) {
+          const mobileRes = await runSearchPhase("Mobile", true, startPointsRef);
+          allReachedLimit = pcRes.reachedLimit && mobileRes.reachedLimit;
+        }
+      }
+    }
+
+    if (allReachedLimit && isRunning) {
+      statusMessage = `🎉 ĐÃ ĐẠT GIỚI HẠN ĐIỂM HÔM NAY! (+${earnedPoints} điểm)`;
+    }
   } catch (err) {
     console.error("Farming error:", err);
     statusMessage = "Có lỗi xảy ra: " + (err.message || err);
-    isRunning = false;
   } finally {
+    isRunning = false;
+    await clearMobileEmulation();
+    await closeSearchTarget();
     saveState();
     updateBadge();
 
-    // Tự động mở trang báo cáo HTML ngay khi kết thúc hoặc dừng!
     if (totalSearches > 0) {
-      await finishAndOpenReport(reachedLimit);
+      await finishAndOpenReport(allReachedLimit);
     }
   }
 }
@@ -434,6 +612,8 @@ async function stopFarming() {
   if (!isRunning && totalSearches === 0) return;
   isRunning = false;
   statusMessage = "Đã dừng bởi người dùng.";
+  await clearMobileEmulation();
+  await closeSearchTarget();
   saveState();
   updateBadge();
 
@@ -442,7 +622,6 @@ async function stopFarming() {
   }
 }
 
-// Lắng nghe thông điệp từ popup
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.action === "GET_STATE") {
     sendResponse({
@@ -451,11 +630,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       earnedPoints,
       totalSearches,
       statusMessage,
-      delaySeconds
+      delaySeconds,
+      currentMode
     });
   } else if (message.action === "START") {
-    if (typeof message.delaySeconds === 'number') {
+    if (typeof message.delaySeconds === "number") {
       delaySeconds = message.delaySeconds;
+    }
+    if (["both", "mobile", "pc"].includes(message.mode)) {
+      currentMode = message.mode;
     }
     startFarmingLoop();
     sendResponse({ success: true });

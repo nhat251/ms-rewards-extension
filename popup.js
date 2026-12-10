@@ -15,6 +15,9 @@ document.addEventListener("DOMContentLoaded", () => {
   const startBtn = document.getElementById("startBtn");
   const stopBtn = document.getElementById("stopBtn");
   const openReportBtn = document.getElementById("openReportBtn");
+  const modeButtons = document.querySelectorAll(".mode-btn");
+
+  let selectedMode = "both";
 
   // History elements
   const summaryDate = document.getElementById("summaryDate");
@@ -23,6 +26,35 @@ document.addEventListener("DOMContentLoaded", () => {
   const logsList = document.getElementById("logsList");
   const clearLogsBtn = document.getElementById("clearLogsBtn");
   const openReportBtn2 = document.getElementById("openReportBtn2");
+
+  function escapeHtml(str) {
+    return String(str ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function applySelectedMode(mode) {
+    if (!["both", "mobile", "pc"].includes(mode)) return;
+    selectedMode = mode;
+    modeButtons.forEach((b) => {
+      b.classList.toggle("active", b.getAttribute("data-mode") === selectedMode);
+    });
+  }
+
+  modeButtons.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      applySelectedMode(btn.getAttribute("data-mode"));
+      chrome.storage.local.set({ selectedMode });
+    });
+  });
+
+  chrome.storage.local.get(["selectedMode"], (data) => {
+    if (data.selectedMode) {
+      applySelectedMode(data.selectedMode);
+    }
+  });
 
   // Mở trang báo cáo HTML trực tiếp trên tab mới
   function openReportPage() {
@@ -80,10 +112,13 @@ document.addEventListener("DOMContentLoaded", () => {
       startBtn.disabled = true;
       stopBtn.disabled = false;
       delayInput.disabled = true;
+      modeButtons.forEach((b) => (b.disabled = true));
+      if (state.currentMode) applySelectedMode(state.currentMode);
     } else {
       delayInput.disabled = false;
       startBtn.disabled = false;
       stopBtn.disabled = true;
+      modeButtons.forEach((b) => (b.disabled = false));
 
       if (state.statusMessage && state.statusMessage.includes("GIỚI HẠN")) {
         statusDot.className = "status-dot active";
@@ -137,13 +172,18 @@ document.addEventListener("DOMContentLoaded", () => {
           badgeText = "Chưa tăng";
         }
 
+        const modeBadge = log.mode
+          ? `<span class="log-mode-badge">${escapeHtml(log.mode)}</span>`
+          : "";
+        const safeQuery = escapeHtml(log.query);
+
         html += `
           <div class="log-item">
             <div class="log-item-top">
-              <span class="log-time">${log.time} - ${log.date}</span>
+              <span class="log-time">${modeBadge}${escapeHtml(log.time)} - ${escapeHtml(log.date)}</span>
               <span class="log-badge ${badgeClass}">${badgeText}</span>
             </div>
-            <div class="log-query" title="${log.query}">🔍 ${log.query}</div>
+            <div class="log-query" title="${safeQuery}">🔍 ${safeQuery}</div>
             <div class="log-points">Điểm: ${log.before.toLocaleString()} ➔ ${log.after.toLocaleString()}</div>
           </div>
         `;
@@ -173,7 +213,7 @@ document.addEventListener("DOMContentLoaded", () => {
     statusText.innerText = "Đang khởi động...";
     statusDot.className = "status-dot active";
 
-    chrome.runtime.sendMessage({ action: "START", delaySeconds: delay }, () => {
+    chrome.runtime.sendMessage({ action: "START", delaySeconds: delay, mode: selectedMode }, () => {
       fetchState();
     });
   });
