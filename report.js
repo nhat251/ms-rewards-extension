@@ -59,6 +59,13 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     let rowsHtml = "";
+    const escapeHtml = (str) =>
+      String(str ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+
     sessionLogs.forEach((log, index) => {
       let badgeHtml = "";
       if (log.status === "limit") {
@@ -69,11 +76,13 @@ document.addEventListener("DOMContentLoaded", () => {
         badgeHtml = `<span class="badge badge-success">+${log.diff} điểm</span>`;
       }
 
+      const modeTag = log.mode ? `<span class="badge badge-mode">${escapeHtml(log.mode)}</span> ` : "";
+
       rowsHtml += `
         <tr>
           <td style="color: #6c7086;">${index + 1}</td>
-          <td style="color: #a6adc8; font-size: 12px;">${log.time}</td>
-          <td><span class="query-text">🔍 ${log.query}</span></td>
+          <td style="color: #a6adc8; font-size: 12px;">${escapeHtml(log.time)}</td>
+          <td>${modeTag}<span class="query-text">🔍 ${escapeHtml(log.query)}</span></td>
           <td><span class="points-change">${log.before.toLocaleString()} ➔ ${log.after.toLocaleString()}</span></td>
           <td style="text-align: right;">${badgeHtml}</td>
         </tr>
