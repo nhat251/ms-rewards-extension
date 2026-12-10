@@ -1,6 +1,6 @@
 let isRunning = false;
 let searchTabId = null;
-let searchWindowId = null;
+let debuggerTabId = null;
 let currentPoints = 0;
 let startPoints = 0;
 let earnedPoints = 0;
@@ -14,8 +14,6 @@ let sessionStartTime = null;
 let currentSessionLogs = [];
 let reportOpened = false;
 
-const MOBILE_UA_RULE_ID = 1001;
-const MOBILE_SCRIPT_ID = "mobile-spoof";
 const MOBILE_USER_AGENT =
   "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 EdgA/131.0.2903.87";
 
@@ -62,66 +60,65 @@ function updateBadge() {
   }
 }
 
+chrome.debugger.onDetach.addListener((source) => {
+  if (source.tabId !== undefined && source.tabId === debuggerTabId) {
+    debuggerTabId = null;
+  }
+});
+
 async function enableMobileEmulation(tabId) {
-  await chrome.declarativeNetRequest.updateSessionRules({
-    removeRuleIds: [MOBILE_UA_RULE_ID],
-    addRules: [
-      {
-        id: MOBILE_UA_RULE_ID,
-        priority: 1,
-        action: {
-          type: "modifyHeaders",
-          requestHeaders: [
-            { header: "User-Agent", operation: "set", value: MOBILE_USER_AGENT },
-            {
-              header: "sec-ch-ua",
-              operation: "set",
-              value: '"Microsoft Edge";v="131", "Chromium";v="131", "Not_A Brand";v="24"'
-            },
-            { header: "sec-ch-ua-mobile", operation: "set", value: "?1" },
-            { header: "sec-ch-ua-platform", operation: "set", value: '"Android"' },
-            { header: "sec-ch-ua-platform-version", operation: "set", value: '"14.0.0"' },
-            { header: "sec-ch-ua-model", operation: "set", value: '"Pixel 8"' }
-          ]
-        },
-        condition: {
-          tabIds: [tabId],
-          urlFilter: "||bing.com",
-          resourceTypes: ["main_frame", "sub_frame", "xmlhttprequest", "script", "other"]
-        }
-      }
-    ]
+  await clearMobileEmulation();
+  await chrome.debugger.attach({ tabId }, "1.3");
+  debuggerTabId = tabId;
+
+  await chrome.debugger.sendCommand({ tabId }, "Emulation.setDeviceMetricsOverride", {
+    width: 412,
+    height: 915,
+    deviceScaleFactor: 2.625,
+    mobile: true
   });
 
-  await chrome.scripting.unregisterContentScripts({ ids: [MOBILE_SCRIPT_ID] }).catch(() => {});
-  await chrome.scripting.registerContentScripts([
-    {
-      id: MOBILE_SCRIPT_ID,
-      matches: ["https://*.bing.com/*"],
-      js: ["mobile-spoof.js"],
-      runAt: "document_start",
-      world: "MAIN"
+  await chrome.debugger.sendCommand({ tabId }, "Emulation.setTouchEmulationEnabled", {
+    enabled: true,
+    maxTouchPoints: 5
+  });
+
+  await chrome.debugger.sendCommand({ tabId }, "Emulation.setUserAgentOverride", {
+    userAgent: MOBILE_USER_AGENT,
+    platform: "Linux armv81",
+    userAgentMetadata: {
+      brands: [
+        { brand: "Microsoft Edge", version: "131" },
+        { brand: "Chromium", version: "131" },
+        { brand: "Not_A Brand", version: "24" }
+      ],
+      fullVersionList: [
+        { brand: "Microsoft Edge", version: "131.0.2903.87" },
+        { brand: "Chromium", version: "131.0.6778.108" },
+        { brand: "Not_A Brand", version: "24.0.0.0" }
+      ],
+      platform: "Android",
+      platformVersion: "14.0.0",
+      architecture: "",
+      model: "Pixel 8",
+      mobile: true,
+      bitness: "",
+      wow64: false
     }
-  ]);
+  });
 }
 
 async function clearMobileEmulation() {
-  await chrome.declarativeNetRequest
-    .updateSessionRules({ removeRuleIds: [MOBILE_UA_RULE_ID] })
-    .catch(() => {});
-  await chrome.scripting.unregisterContentScripts({ ids: [MOBILE_SCRIPT_ID] }).catch(() => {});
+  if (debuggerTabId === null) return;
+  const tabId = debuggerTabId;
+  debuggerTabId = null;
+  try {
+    await chrome.debugger.detach({ tabId });
+  } catch {}
 }
 
 async function closeSearchTarget() {
-  if (searchWindowId !== null) {
-    try {
-      await chrome.windows.remove(searchWindowId);
-    } catch {}
-    searchWindowId = null;
-    searchTabId = null;
-    return;
-  }
-
+  await clearMobileEmulation();
   if (searchTabId !== null) {
     try {
       await chrome.tabs.remove(searchTabId);
@@ -265,6 +262,9 @@ async function getTabPoints(tabId) {
           });
           if (res.ok) {
             const data = await res.json();
+            if (data?.userInfo?.isRewardsUser === false) {
+              return null;
+            }
             if (data && data.userInfo && typeof data.userInfo.balance === "number") {
               return data.userInfo.balance;
             }
@@ -282,6 +282,9 @@ async function getTabPoints(tabId) {
           const dc = widget?.getAttribute("data-content");
           if (dc) {
             const parsed = JSON.parse(atob(dc));
+            if (parsed && parsed.isRewardsUser === false) {
+              return null;
+            }
             if (parsed && typeof parsed.balance === "number") {
               return parsed.balance;
             }
@@ -371,34 +374,36 @@ function waitForTabComplete(tabId, timeoutMs = 15000) {
   });
 }
 
+async function getTargetWindowId() {
+  try {
+    const win = await chrome.windows.getLastFocused({ windowTypes: ["normal"] });
+    if (win && win.id !== undefined) return win.id;
+  } catch {}
+  return undefined;
+}
+
 async function createSearchTarget(isMobileMode) {
-  if (isMobileMode) {
-    const win = await chrome.windows.create({
-      url: "about:blank",
-      type: "popup",
-      width: 412,
-      height: 915,
-      focused: true
-    });
-    searchWindowId = win.id;
-    searchTabId = win.tabs[0].id;
-    await enableMobileEmulation(searchTabId);
-    const loadPromise = waitForTabComplete(searchTabId);
-    await chrome.tabs.update(searchTabId, {
-      url: "https://www.bing.com/search?q=microsoft+rewards&form=QBLH"
-    });
-    await loadPromise;
-    return;
+  await clearMobileEmulation();
+  const windowId = await getTargetWindowId();
+  const createOpts = {
+    url: isMobileMode ? "about:blank" : "https://www.bing.com",
+    active: true
+  };
+  if (windowId !== undefined) {
+    createOpts.windowId = windowId;
   }
 
-  await clearMobileEmulation();
-  const tab = await chrome.tabs.create({
-    url: "https://www.bing.com",
-    active: true
-  });
-  searchWindowId = null;
+  const tab = await chrome.tabs.create(createOpts);
   searchTabId = tab.id;
-  await waitForTabComplete(searchTabId);
+
+  if (isMobileMode) {
+    await enableMobileEmulation(searchTabId);
+    const loadPromise = waitForTabComplete(searchTabId);
+    await chrome.tabs.update(searchTabId, { url: "https://www.bing.com" });
+    await loadPromise;
+  } else {
+    await waitForTabComplete(searchTabId);
+  }
 }
 
 async function runSearchPhase(modeLabel, isMobileMode, startPointsRef) {
@@ -449,9 +454,10 @@ async function runSearchPhase(modeLabel, isMobileMode, startPointsRef) {
       const searchTriggered = await triggerRealSearch(searchTabId, query);
 
       if (!searchTriggered) {
-        await chrome.tabs.update(searchTabId, {
-          url: `https://www.bing.com/search?q=${encodeURIComponent(query)}&form=QBLH`
-        });
+        const fallbackUrl = isMobileMode
+          ? `https://www.bing.com/search?q=${encodeURIComponent(query)}`
+          : `https://www.bing.com/search?q=${encodeURIComponent(query)}&form=QBLH`;
+        await chrome.tabs.update(searchTabId, { url: fallbackUrl });
       }
 
       const loaded = await loadPromise;
@@ -545,9 +551,6 @@ async function runSearchPhase(modeLabel, isMobileMode, startPointsRef) {
     }
   } finally {
     await closeSearchTarget();
-    if (isMobileMode) {
-      await clearMobileEmulation();
-    }
   }
 
   return { reachedLimit, aborted };
@@ -597,7 +600,6 @@ async function startFarmingLoop() {
     statusMessage = "Có lỗi xảy ra: " + (err.message || err);
   } finally {
     isRunning = false;
-    await clearMobileEmulation();
     await closeSearchTarget();
     saveState();
     updateBadge();
@@ -612,7 +614,6 @@ async function stopFarming() {
   if (!isRunning && totalSearches === 0) return;
   isRunning = false;
   statusMessage = "Đã dừng bởi người dùng.";
-  await clearMobileEmulation();
   await closeSearchTarget();
   saveState();
   updateBadge();

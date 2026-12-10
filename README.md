@@ -5,7 +5,7 @@ Tiện ích mở rộng (Manifest V3) chuẩn Microsoft Edge và Chromium giúp 
 ## Tính năng nổi bật
 
 - 💻 **PC Search (90đ + 12đ):** Tự động nhập từ khóa vào ô tìm kiếm và submit form thật để sinh mã phiên `cvid` và `form=QBLH`.
-- 📱 **Mobile Search (60đ):** Mở cửa sổ popup kích thước điện thoại (`412x915`), giả lập Edge Android (`EdgA/131.0.2903.87`) cả ở tầng HTTP header (`declarativeNetRequestWithHostAccess` giới hạn riêng cho tab tìm kiếm) lẫn `navigator` / `userAgentData` trong `MAIN` world.
+- 📱 **Mobile Search (60đ):** Mở tab ngay trong cửa sổ profile đang dùng và gắn `chrome.debugger` (CDP `Emulation.setDeviceMetricsOverride`, `setTouchEmulationEnabled`, `setUserAgentOverride`) để giả lập Edge Android (`EdgA/131.0.2903.87`, `412x915`, `touch`) chuẩn như DevTools/Selenium. *(Lưu ý: Edge sẽ hiển thị thanh thông báo đang debug ở phía trên trong lúc chạy Mobile và tự tắt khi xong).*
 - ⚡ **Chế độ kết hợp (150đ):** Chọn chạy riêng **PC**, riêng **Mobile**, hoặc **Cả hai** (xong PC tự chuyển sang Mobile).
 - 🔄 **Tự động F5 (Reload):** Làm mới tab sau mỗi lượt tìm kiếm để Bing cập nhật số điểm mới nhất từ máy chủ.
 - ⏱ **Kiểm tra tăng điểm:** Gọi API nội bộ Bing `/rewards/panelflyout/getuserinfo` kết hợp quét DOM/widget, xác nhận điểm đã tăng mới tiếp tục tìm từ tiếp theo.
