@@ -1,6 +1,7 @@
 let isRunning = false;
 let searchTabId = null;
 let searchWindowId = null;
+let placeholderTabId = null;
 let currentPoints = 0;
 let startPoints = 0;
 let earnedPoints = 0;
@@ -115,19 +116,59 @@ async function clearMobileEmulation() {
 async function closeSearchTarget() {
   if (searchWindowId !== null) {
     try {
-      await chrome.windows.remove(searchWindowId);
-    } catch {}
-    searchWindowId = null;
-    searchTabId = null;
+      const normalWins = await chrome.windows.getAll({ windowTypes: ["normal"] });
+      if (normalWins.length > 0) {
+        await chrome.windows.remove(searchWindowId);
+        searchWindowId = null;
+        searchTabId = null;
+      }
+    } catch {
+      searchWindowId = null;
+      searchTabId = null;
+    }
     return;
   }
 
   if (searchTabId !== null) {
     try {
-      await chrome.tabs.remove(searchTabId);
+      const tab = await chrome.tabs.get(searchTabId);
+      const tabsInWindow = await chrome.tabs.query({ windowId: tab.windowId });
+      const normalWins = await chrome.windows.getAll({ windowTypes: ["normal"] });
+      if (tabsInWindow.length <= 1 && normalWins.length <= 1) {
+        await chrome.tabs.update(searchTabId, { url: "about:blank" });
+        placeholderTabId = searchTabId;
+      } else {
+        await chrome.tabs.remove(searchTabId);
+      }
     } catch {}
     searchTabId = null;
   }
+}
+
+async function openReportTab() {
+  const reportUrl = chrome.runtime.getURL("report.html");
+
+  if (placeholderTabId !== null) {
+    const tabId = placeholderTabId;
+    placeholderTabId = null;
+    try {
+      const updated = await chrome.tabs.update(tabId, { url: reportUrl, active: true });
+      if (updated?.windowId !== undefined) {
+        await chrome.windows.update(updated.windowId, { focused: true }).catch(() => {});
+      }
+      return;
+    } catch {}
+  }
+
+  const normalWins = await chrome.windows.getAll({ windowTypes: ["normal"] });
+  if (normalWins.length > 0) {
+    const winId = normalWins[0].id;
+    await chrome.tabs.create({ windowId: winId, url: reportUrl, active: true });
+    await chrome.windows.update(winId, { focused: true }).catch(() => {});
+    return;
+  }
+
+  await chrome.windows.create({ url: reportUrl, type: "normal", focused: true });
 }
 
 async function addLogEntry(query, before, after, diff, status, modeLabel) {
@@ -197,12 +238,8 @@ async function finishAndOpenReport(isLimitReached) {
     };
 
     await chrome.storage.local.set({ lastSessionReport: report });
+    await openReportTab();
     await closeSearchTarget();
-
-    await chrome.tabs.create({
-      url: chrome.runtime.getURL("report.html"),
-      active: true
-    });
   } catch (err) {
     console.error("Lỗi khi mở trang báo cáo:", err);
   }
@@ -265,6 +302,9 @@ async function getTabPoints(tabId) {
           });
           if (res.ok) {
             const data = await res.json();
+            if (data?.userInfo?.isRewardsUser === false) {
+              return null;
+            }
             if (data && data.userInfo && typeof data.userInfo.balance === "number") {
               return data.userInfo.balance;
             }
@@ -353,20 +393,20 @@ function waitForTabComplete(tabId, timeoutMs = 15000) {
     const onUpdated = (updatedTabId, changeInfo) => {
       if (updatedTabId === tabId && changeInfo.status === "complete") {
         cleanup();
-        resolve(true);
+        resolve({ loaded: true, closed: false });
       }
     };
     const onRemoved = (removedTabId) => {
       if (removedTabId === tabId) {
         cleanup();
-        resolve(false);
+        resolve({ loaded: false, closed: true });
       }
     };
     chrome.tabs.onUpdated.addListener(onUpdated);
     chrome.tabs.onRemoved.addListener(onRemoved);
     timeoutId = setTimeout(() => {
       cleanup();
-      resolve(false);
+      resolve({ loaded: false, closed: false });
     }, timeoutMs);
   });
 }
@@ -392,11 +432,26 @@ async function createSearchTarget(isMobileMode) {
   }
 
   await clearMobileEmulation();
-  const tab = await chrome.tabs.create({
-    url: "https://www.bing.com",
-    active: true
-  });
   searchWindowId = null;
+
+  if (placeholderTabId !== null) {
+    const tabId = placeholderTabId;
+    placeholderTabId = null;
+    try {
+      const loadPromise = waitForTabComplete(tabId);
+      await chrome.tabs.update(tabId, { url: "https://www.bing.com", active: true });
+      searchTabId = tabId;
+      await loadPromise;
+      return;
+    } catch {}
+  }
+
+  const normalWins = await chrome.windows.getAll({ windowTypes: ["normal"] });
+  const createOpts = { url: "https://www.bing.com", active: true };
+  if (normalWins.length > 0) {
+    createOpts.windowId = normalWins[0].id;
+  }
+  const tab = await chrome.tabs.create(createOpts);
   searchTabId = tab.id;
   await waitForTabComplete(searchTabId);
 }
@@ -454,9 +509,9 @@ async function runSearchPhase(modeLabel, isMobileMode, startPointsRef) {
         });
       }
 
-      const loaded = await loadPromise;
-      if (!isRunning || !loaded) {
-        if (!loaded && isRunning) {
+      const loadResult = await loadPromise;
+      if (!isRunning || loadResult.closed) {
+        if (loadResult.closed && isRunning) {
           statusMessage = `[${modeLabel}] Tab tìm kiếm đã bị đóng.`;
           aborted = true;
           isRunning = false;
@@ -480,9 +535,9 @@ async function runSearchPhase(modeLabel, isMobileMode, startPointsRef) {
       saveState();
       const reloadPromise = waitForTabComplete(searchTabId);
       await chrome.tabs.reload(searchTabId, { bypassCache: true });
-      const reloaded = await reloadPromise;
-      if (!isRunning || !reloaded) {
-        if (!reloaded && isRunning) {
+      const reloadResult = await reloadPromise;
+      if (!isRunning || reloadResult.closed) {
+        if (reloadResult.closed && isRunning) {
           statusMessage = `[${modeLabel}] Tab tìm kiếm đã bị đóng.`;
           aborted = true;
           isRunning = false;
@@ -557,6 +612,7 @@ async function startFarmingLoop() {
   if (isRunning) return;
   isRunning = true;
   reportOpened = false;
+  placeholderTabId = null;
   sessionStartTime = Date.now();
   currentSessionLogs = [];
   startPoints = 0;
@@ -598,12 +654,13 @@ async function startFarmingLoop() {
   } finally {
     isRunning = false;
     await clearMobileEmulation();
-    await closeSearchTarget();
     saveState();
     updateBadge();
 
     if (totalSearches > 0) {
       await finishAndOpenReport(allReachedLimit);
+    } else {
+      await closeSearchTarget();
     }
   }
 }
@@ -613,12 +670,13 @@ async function stopFarming() {
   isRunning = false;
   statusMessage = "Đã dừng bởi người dùng.";
   await clearMobileEmulation();
-  await closeSearchTarget();
   saveState();
   updateBadge();
 
   if (totalSearches > 0) {
     await finishAndOpenReport(false);
+  } else {
+    await closeSearchTarget();
   }
 }
 
