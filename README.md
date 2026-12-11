@@ -2,6 +2,39 @@
 
 Tiện ích mở rộng (Manifest V3) chuẩn Microsoft Edge và Chromium giúp tự động tìm kiếm Bing cày điểm Microsoft Rewards cả **PC (90 điểm + 12 điểm Edge bonus)** và **Mobile (60 điểm)**, kiểm tra tăng điểm chính xác và tự động dừng khi đạt giới hạn ngày.
 
+Nếu chế độ Mobile của extension không được Bing ghi nhận trên macOS, có thể chạy **Python/Selenium CLI** bên dưới. Người dùng đã xác nhận luồng CLI tăng bộ đếm Mobile `3/60 → 6/60 → 9/60` trên macOS với Edge `158.0.4370.61`; đây là phương án thay thế, chưa xác định nguyên nhân extension không được cộng điểm.
+
+## Chạy Mobile bằng Terminal trên macOS
+
+Cần **Python 3.10+**, **Microsoft Edge** và kết nối Internet. Tại thư mục repo:
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python ms_rewards_farmer.py --mobile --searches 35 --interval 5 --port 0
+```
+
+Tắt phiên extension đang chạy trước khi dùng CLI. Selenium mở Edge với profile riêng tại `~/.edge_rewards_profile`; đăng nhập Microsoft trong cửa sổ đó nếu cần. Có thể dùng `--profile /duong/dan/profile` để chọn profile khác. Selenium Manager tự tìm hoặc tải EdgeDriver khi khởi chạy lần đầu.
+
+Luồng Mobile giữ cấu hình của script đã được người dùng kiểm chứng: Edge Android / Pixel 8, kích thước `412×915`, DPR `2.625`, touch và Client Hints Android. Script nhập từng ký tự, nhấn Enter, đọc bộ đếm Mobile từ tab `/rewardsapp/flyout` riêng và đợi khoảng 20 giây để xác nhận tăng ít nhất 3 điểm. Script dừng khi bộ đếm đạt hạn mức hoặc sau 3 lượt liên tiếp không tăng; không tăng điểm chưa chứng minh đã hết hạn mức.
+
+Giữ **cả tab tìm kiếm và tab Rewards** mở. Nếu một tab hoặc phiên Edge đóng, script báo lỗi ngắn và dừng thay vì thử điều hướng tiếp trên tab đã đóng. Nhấn **Ctrl+C** trong Terminal để dừng; script sẽ đóng phiên Edge của nó.
+
+`--port 0` (mặc định) luôn tạo phiên riêng để áp dụng giả lập Mobile. Cổng CDP khác chỉ dùng khi kết nối một phiên **desktop** có sẵn; Mobile không tự gắn vào phiên desktop vì cấu hình `mobileEmulation` sẽ bị bỏ qua. Không cần cài UserScript/Tampermonkey để chạy CLI này.
+
+Bộ đọc flyout dùng bố cục tiếng Anh `EARNINGS`, bộ đếm PC rồi Mobile như script đã chạy thành công. Nếu Bing thay đổi giao diện/ngôn ngữ, script có thể không đọc được điểm và sẽ chờ đăng nhập hoặc dừng sau các lượt không tăng. `--headless` có sẵn nhưng chưa được người dùng xác nhận cộng điểm; lệnh trên chạy Edge có cửa sổ.
+
+### Kiểm tra CLI
+
+```bash
+python -m unittest discover -s tests -v
+python -m py_compile ms_rewards_farmer.py
+python ms_rewards_farmer.py --help
+```
+
+Tests dùng driver giả để kiểm tra cấu hình, bộ đếm Mobile, quota, tab bị đóng và dọn phiên. Tests không tìm kiếm bằng tài khoản thật hoặc khẳng định Microsoft sẽ cộng điểm.
+
 ## Tính năng nổi bật
 
 - 💻 **PC Search (90đ + 12đ):** Tự động nhập từ khóa vào ô tìm kiếm và submit form thật để sinh mã phiên `cvid` và `form=QBLH`.
