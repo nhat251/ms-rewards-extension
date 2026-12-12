@@ -3,6 +3,7 @@
 
 import os
 import queue
+import re
 import shutil
 import signal
 import subprocess
@@ -111,6 +112,14 @@ def terminate_process_tree(pid):
             pass
 
 
+def parse_quota_log_line(line):
+    match = re.search(r"\[([^\]]+)\]\s+Hạn mức hôm nay:\s*PC\s+(\S+)\s*\|\s*Mobile\s+(\S+)", line or "")
+    if not match:
+        return None
+    profile_name, pc_part, mob_part = match.groups()
+    return profile_name, f"PC {pc_part} | MB {mob_part}"
+
+
 def build_farmer_command(
     python_executable,
     script_path,
@@ -120,6 +129,7 @@ def build_farmer_command(
     interval=3.0,
     headless=False,
     login_only=False,
+    check_quota=False,
     frozen=False,
     stop_file=None,
     browser="chrome",
@@ -147,6 +157,8 @@ def build_farmer_command(
         cmd.extend(["--browser", browser])
     if login_only:
         cmd.append("--login-only")
+    elif check_quota:
+        cmd.append("--check-quota")
     else:
         cmd.extend([
             "--mode",
@@ -176,6 +188,7 @@ def launch_gui():
 
             self.script_path = Path(__file__).resolve().parent / "ms_rewards_farmer.py"
             self.profile_vars = {}
+            self.quota_cache = {}
             self.process = None
             self.stop_file = None
             self.force_kill_after_id = None
@@ -280,6 +293,21 @@ def launch_gui():
             )
             self.start_btn.pack(side="left", padx=(0, 6))
 
+            self.check_btn = tk.Button(
+                action_bar,
+                text="📊 Kiểm tra điểm",
+                command=self.check_quota,
+                bg="#0078d4",
+                fg="white",
+                activebackground="#005a9e",
+                activeforeground="white",
+                relief="flat",
+                padx=12,
+                pady=6,
+                font=("Segoe UI", 10, "bold"),
+            )
+            self.check_btn.pack(side="left", padx=(0, 6))
+
             self.stop_btn = tk.Button(
                 action_bar,
                 text="⏹ Dừng",
@@ -333,9 +361,10 @@ def launch_gui():
                     var = tk.BooleanVar(value=checked)
                     var.trace_add("write", lambda *_args: self._update_selection_status())
                     self.profile_vars[name] = var
+                    badge = f" — {self.quota_cache[name]}" if name in self.quota_cache else ""
                     cb = ttk.Checkbutton(
                         self.profile_list_frame,
-                        text=f"Profile {name}  ({os.path.basename(item['profile_path'])})",
+                        text=f"Profile {name}  ({os.path.basename(item['profile_path'])}){badge}",
                         variable=var,
                     )
                     cb.pack(anchor="w", pady=2, padx=4)
@@ -472,6 +501,19 @@ def launch_gui():
 
             self._launch_command(cmd, label=f"Đang chạy {len(selected)} profile ({self.mode_var.get().upper()})...")
 
+        def check_quota(self):
+            selected = self._get_selected_profiles()
+            try:
+                cmd = self._build_cmd(
+                    selected,
+                    headless=self.headless_var.get(),
+                    check_quota=True,
+                )
+            except ValueError as exc:
+                messagebox.showwarning("Chưa chọn profile", str(exc))
+                return
+            self._launch_command(cmd, label=f"Đang kiểm tra hạn mức {len(selected)} profile...")
+
         def _launch_command(self, cmd, label):
             if self.process is not None:
                 messagebox.showinfo("Đang chạy", "Một phiên chạy đang hoạt động.")
@@ -486,6 +528,7 @@ def launch_gui():
             cmd_with_stop = [*cmd, "--stop-file", self.stop_file]
 
             self.start_btn.configure(state="disabled")
+            self.check_btn.configure(state="disabled")
             self.stop_btn.configure(state="normal")
             self.status_var.set(label)
             self._append_log(f"\n▶ Chạy lệnh: {' '.join(cmd_with_stop)}\n")
@@ -556,7 +599,7 @@ def launch_gui():
             self.stop_requested = True
             self.stop_btn.configure(state="disabled")
             self.status_var.set("Đang dừng...")
-            self._append_log("\n⏹ Đang dừng tiến trình và đóng Edge...\n")
+            self._append_log("\n⏹ Đang dừng tiến trình và đóng trình duyệt...\n")
             self._write_stop_file()
             if self.force_kill_after_id is not None:
                 self.root.after_cancel(self.force_kill_after_id)
@@ -579,6 +622,9 @@ def launch_gui():
                     kind, payload = self.log_queue.get_nowait()
                     if kind == "log":
                         self._append_log(payload)
+                        parsed_quota = parse_quota_log_line(payload)
+                        if parsed_quota:
+                            self.quota_cache[parsed_quota[0]] = parsed_quota[1]
                     elif kind == "done":
                         if self.force_kill_after_id is not None:
                             self.root.after_cancel(self.force_kill_after_id)
@@ -587,6 +633,7 @@ def launch_gui():
                         self.stop_file = None
                         self.process = None
                         self.start_btn.configure(state="normal")
+                        self.check_btn.configure(state="normal")
                         self.stop_btn.configure(state="disabled")
                         if self.stop_requested:
                             self._append_log("\n👋 Đã dừng theo yêu cầu.\n")
