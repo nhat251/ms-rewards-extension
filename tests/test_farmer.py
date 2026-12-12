@@ -3,18 +3,26 @@ import importlib.util
 import io
 import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, PropertyMock, patch
 
 from selenium.common.exceptions import NoSuchWindowException, TimeoutException
 from selenium.webdriver.common.keys import Keys
 
 
-script = Path(os.environ.get("REWARDS_SCRIPT", Path(__file__).resolve().parents[1] / "ms_rewards_farmer.py"))
+repo_dir = Path(__file__).resolve().parents[1]
+if str(repo_dir) not in sys.path:
+    sys.path.insert(0, str(repo_dir))
+
+script = Path(os.environ.get("REWARDS_SCRIPT", repo_dir / "ms_rewards_farmer.py"))
 spec = importlib.util.spec_from_file_location("farmer", script)
 farmer = importlib.util.module_from_spec(spec)
+sys.modules["ms_rewards_farmer"] = farmer
 spec.loader.exec_module(farmer)
+
+import ms_rewards_gui as gui
 
 
 class SearchTests(unittest.TestCase):
@@ -80,6 +88,7 @@ class DriverTests(unittest.TestCase):
         self.assertEqual(device["deviceMetrics"], {"width": 412, "height": 915, "pixelRatio": 2.625, "touch": True})
         self.assertEqual(device["clientHints"], {"platform": "Android", "mobile": True})
         self.assertIn("EdgA/", device["userAgent"])
+        self.assertFalse(options.experimental_options["prefs"]["signin.allowed"])
 
     def test_mobile_does_not_attach_without_applying_emulation(self):
         with patch.object(farmer, "check_cdp_available", return_value=True), patch.object(farmer.webdriver, "Edge") as edge:
@@ -94,6 +103,16 @@ class DriverTests(unittest.TestCase):
         self.assertIn("--user-data-dir=/tmp/edge-data", options.arguments)
         self.assertIn("--profile-directory=Profile 1", options.arguments)
 
+    def test_chrome_mobile_uses_chrome_driver_without_edge_sso_flags(self):
+        with patch.object(farmer.webdriver, "Chrome") as chrome, patch.object(farmer.webdriver, "Edge") as edge, contextlib.redirect_stdout(io.StringIO()):
+            farmer.init_driver(mobile=True, browser="chrome")
+        edge.assert_not_called()
+        options = chrome.call_args.kwargs["options"]
+        device = options.experimental_options["mobileEmulation"]
+        self.assertEqual(device["clientHints"], {"platform": "Android", "mobile": True})
+        self.assertIn("EdgA/", device["userAgent"])
+        self.assertNotIn("--disable-features=msEdgeSignIn,msImplicitSignIn", options.arguments)
+
 
 class SessionTests(unittest.TestCase):
     def run_session(self, points):
@@ -101,7 +120,7 @@ class SessionTests(unittest.TestCase):
         driver.current_window_handle = "search"
         reads = [{"points": value, "limit": 60} for value in points]
         clock = iter(range(1000))
-        with patch.object(farmer, "DEFAULT_PROFILES_DIR", "/nonexistent_profiles_dir"), \
+        with patch.object(farmer, "DEFAULT_CHROME_PROFILES_DIR", "/nonexistent_profiles_dir"), \
                 patch.object(farmer.sys, "argv", ["farmer", "--mobile", "--searches", "35"]), \
                 patch.object(farmer, "init_driver", return_value=driver), \
                 patch.object(farmer, "wait_for_user_login", return_value=(points[0], 60)), \
@@ -133,7 +152,7 @@ class SessionTests(unittest.TestCase):
         self.assertIn("3 lần liên tiếp", output)
 
     def test_driver_startup_failure_is_reported(self):
-        with patch.object(farmer, "DEFAULT_PROFILES_DIR", "/nonexistent_profiles_dir"), \
+        with patch.object(farmer, "DEFAULT_CHROME_PROFILES_DIR", "/nonexistent_profiles_dir"), \
                 patch.object(farmer.sys, "argv", ["farmer", "--mobile"]), \
                 patch.object(farmer, "init_driver", side_effect=RuntimeError("startup failed")), \
                 contextlib.redirect_stdout(io.StringIO()) as output:
@@ -144,7 +163,7 @@ class SessionTests(unittest.TestCase):
         driver = Mock()
         driver.current_window_handle = "search"
         driver.switch_to.new_window.side_effect = NoSuchWindowException("closed")
-        with patch.object(farmer, "DEFAULT_PROFILES_DIR", "/nonexistent_profiles_dir"), \
+        with patch.object(farmer, "DEFAULT_CHROME_PROFILES_DIR", "/nonexistent_profiles_dir"), \
                 patch.object(farmer.sys, "argv", ["farmer", "--mobile"]), \
                 patch.object(farmer, "init_driver", return_value=driver), \
                 contextlib.redirect_stdout(io.StringIO()) as output:
@@ -222,7 +241,7 @@ class SessionTests(unittest.TestCase):
                 return drv
 
             clock = iter(range(10000))
-            with patch.object(farmer, "DEFAULT_PROFILES_DIR", tmpdir), \
+            with patch.object(farmer, "DEFAULT_CHROME_PROFILES_DIR", tmpdir), \
                     patch.object(farmer.sys, "argv", ["farmer"]), \
                     patch.object(farmer, "init_driver", side_effect=fake_init_driver), \
                     patch.object(farmer, "wait_for_user_login", side_effect=lambda d, mobile=False, **kw: (60, 60) if mobile else (1000, None)), \
@@ -253,7 +272,7 @@ class SessionTests(unittest.TestCase):
                 calls.append(kwargs)
                 return drv
 
-            with patch.object(farmer, "DEFAULT_PROFILES_DIR", tmpdir), \
+            with patch.object(farmer, "DEFAULT_CHROME_PROFILES_DIR", tmpdir), \
                     patch.object(farmer.sys, "argv", ["farmer", "--mode", "mobile", "--profiles", "2"]), \
                     patch.object(farmer, "init_driver", side_effect=fake_init_driver), \
                     patch.object(farmer, "wait_for_user_login", return_value=(60, 60)), \
@@ -263,6 +282,169 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(result, 0)
         self.assertEqual(len(calls), 1)
         self.assertTrue(calls[0]["profile_path"].endswith("profile_2"))
+
+    def test_login_only_waits_for_window_close_without_searching(self):
+        driver = Mock()
+        driver.current_window_handle = "tab-1"
+        type(driver).window_handles = PropertyMock(side_effect=[["tab-1"], []])
+        with patch.object(farmer, "DEFAULT_CHROME_PROFILES_DIR", "/nonexistent_profiles_dir"), \
+                patch.object(farmer.sys, "argv", ["farmer", "--login-only"]), \
+                patch.object(farmer, "init_driver", return_value=driver) as init, \
+                patch.object(farmer, "wait_for_user_login") as wait_login, \
+                patch.object(farmer, "search_query") as search, \
+                patch.object(farmer.time, "sleep"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            result = farmer.main()
+        self.assertEqual(result, 0)
+        init.assert_called_once()
+        self.assertFalse(init.call_args.kwargs["mobile"])
+        driver.get.assert_called_once_with("https://www.bing.com")
+        wait_login.assert_not_called()
+        search.assert_not_called()
+        driver.quit.assert_called_once()
+
+
+class GuiHelperTests(unittest.TestCase):
+    def test_create_list_and_delete_profiles(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            created = gui.create_profile("2", base_dir=tmpdir)
+            self.assertTrue(created["created"])
+            self.assertEqual(created["name"], "2")
+            self.assertTrue(os.path.isdir(created["profile_path"]))
+
+            duplicate = gui.create_profile("2", base_dir=tmpdir)
+            self.assertFalse(duplicate["created"])
+
+            gui.create_profile("default", base_dir=tmpdir)
+            listed = gui.list_available_profiles(base_dir=tmpdir)
+            self.assertEqual([item["name"] for item in listed], ["2", "default"])
+
+            self.assertTrue(gui.delete_profile("2", base_dir=tmpdir))
+            self.assertFalse(gui.delete_profile("2", base_dir=tmpdir))
+            self.assertEqual([item["name"] for item in gui.list_available_profiles(base_dir=tmpdir)], ["default"])
+
+    def test_rename_profile_validation_and_success(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            gui.create_profile("du", base_dir=tmpdir)
+            gui.create_profile("2", base_dir=tmpdir)
+
+            renamed = gui.rename_profile("du", "nick_chinh", base_dir=tmpdir)
+            self.assertEqual(renamed["name"], "nick_chinh")
+            self.assertEqual([item["name"] for item in gui.list_available_profiles(base_dir=tmpdir)], ["2", "nick_chinh"])
+
+            with self.assertRaises(ValueError):
+                gui.rename_profile("nick_chinh", "2", base_dir=tmpdir)
+            with self.assertRaises(ValueError):
+                gui.rename_profile("khong_ton_tai", "3", base_dir=tmpdir)
+            with self.assertRaises(ValueError):
+                gui.rename_profile("nick_chinh", "   ", base_dir=tmpdir)
+
+    def test_build_farmer_command_and_validation(self):
+        cmd = gui.build_farmer_command(
+            python_executable="python",
+            script_path="ms_rewards_farmer.py",
+            selected_profiles=["1", "2"],
+            mode="both",
+            searches=40,
+            interval=3.0,
+            headless=True,
+        )
+        self.assertEqual(
+            cmd,
+            [
+                "python", "-u", "ms_rewards_farmer.py",
+                "--profiles", "1", "2",
+                "--browser", "chrome",
+                "--mode", "both",
+                "--searches", "40",
+                "--interval", "3.0",
+                "--headless",
+            ],
+        )
+
+        login_cmd = gui.build_farmer_command(
+            python_executable="python",
+            script_path="ms_rewards_farmer.py",
+            selected_profiles=["2"],
+            login_only=True,
+            browser="edge",
+        )
+        self.assertEqual(login_cmd, ["python", "-u", "ms_rewards_farmer.py", "--profiles", "2", "--login-only"])
+
+        frozen_cmd = gui.build_farmer_command(
+            python_executable=r"C:\Apps\MS Rewards Farmer.exe",
+            script_path="ms_rewards_farmer.py",
+            selected_profiles=["1", "2"],
+            mode="mobile",
+            searches=25,
+            interval=3.0,
+            frozen=True,
+        )
+        self.assertEqual(
+            frozen_cmd,
+            [
+                r"C:\Apps\MS Rewards Farmer.exe",
+                "--farmer-worker",
+                "--profiles", "1", "2",
+                "--browser", "chrome",
+                "--mode", "mobile",
+                "--searches", "25",
+                "--interval", "3.0",
+            ],
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pythonw = Path(tmpdir) / "pythonw.exe"
+            python_exe = Path(tmpdir) / "python.exe"
+            pythonw.write_text("", encoding="utf-8")
+            python_exe.write_text("", encoding="utf-8")
+            self.assertEqual(gui.resolve_worker_python(pythonw, frozen=False), str(python_exe))
+            self.assertEqual(gui.resolve_worker_python(pythonw, frozen=True), str(pythonw))
+
+        stop_cmd = gui.build_farmer_command(
+            python_executable="python",
+            script_path="ms_rewards_farmer.py",
+            selected_profiles=["1"],
+            stop_file="/tmp/stop.flag",
+            browser="chrome",
+        )
+        self.assertEqual(stop_cmd, ["python", "-u", "ms_rewards_farmer.py", "--profiles", "1", "--browser", "chrome", "--mode", "both", "--searches", "40", "--interval", "3.0", "--stop-file", "/tmp/stop.flag"])
+
+    def test_stop_file_gracefully_aborts_farmer_and_quits_driver(self):
+        driver = Mock()
+        driver.current_window_handle = "tab-1"
+        type(driver).window_handles = PropertyMock(return_value=["tab-1"])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            stop_file = Path(tmpdir) / "stop.flag"
+
+            def create_stop_file(_seconds):
+                stop_file.write_text("stop", encoding="utf-8")
+
+            with patch.object(farmer, "DEFAULT_CHROME_PROFILES_DIR", "/nonexistent_profiles_dir"), \
+                    patch.object(farmer.sys, "argv", ["farmer", "--login-only", "--stop-file", str(stop_file)]), \
+                    patch.object(farmer, "init_driver", return_value=driver), \
+                    patch.object(farmer.time, "sleep", side_effect=create_stop_file), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                result = farmer.main()
+        self.assertEqual(result, 130)
+        driver.quit.assert_called_once()
+
+    def test_terminate_process_tree_uses_taskkill_on_windows(self):
+        with patch.object(gui.sys, "platform", "win32"), \
+                patch.object(gui.subprocess, "CREATE_NO_WINDOW", 0x08000000, create=True), \
+                patch.object(gui.subprocess, "run") as run_mock:
+            gui.terminate_process_tree(4321)
+        run_mock.assert_called_once()
+        self.assertEqual(run_mock.call_args.args[0], ["taskkill", "/PID", "4321", "/T", "/F"])
+
+        for kwargs in [
+            {"selected_profiles": []},
+            {"selected_profiles": ["1"], "mode": "invalid"},
+            {"selected_profiles": ["1"], "searches": 0},
+            {"selected_profiles": ["1"], "interval": 0},
+        ]:
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                gui.build_farmer_command(python_executable="python", script_path="ms_rewards_farmer.py", **kwargs)
 
 
 if __name__ == "__main__":
