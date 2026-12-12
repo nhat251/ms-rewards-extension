@@ -7,7 +7,7 @@ Công cụ Python/Selenium tự động tìm kiếm Bing bằng Microsoft Edge �
 - 💻 **PC Search:** Tự động gõ từng ký tự vào ô tìm kiếm Bing, xác nhận điểm tăng `+3` trên trang trước khi chuyển từ khóa tiếp theo.
 - 📱 **Mobile Search:** Kích hoạt giả lập thiết bị di động (`mobileEmulation`: Edge Android / Pixel 8, kích thước `412×915`, DPR `2.625`, touch và Client Hints Android) và đọc trực tiếp bộ đếm `X/60` từ `/rewardsapp/flyout`.
 - ⚡ **Chế độ gộp `--mode both` (mặc định):** Chạy xong phần **PC**, đóng trình duyệt rồi tự mở lại cùng profile ở chế độ **Mobile**.
-- 👥 **Hỗ trợ nhiều profile (`--profiles 1 2 3`):** Tự tạo các thư mục profile độc lập tại `~/.edge_rewards_profiles/profile_<tên>` để chạy lần lượt từng tài khoản mà không xung đột với trình duyệt Edge đang mở.
+- 👥 **Chạy tất cả profile mặc định:** Tự động quét và chạy tuần tự toàn bộ profile đã tạo trong `~/.edge_rewards_profiles` (không hardcode số lượng); chỉ chạy riêng lẻ khi bạn truyền `--profiles ...`.
 - 🛑 **Tự dừng an toàn:** Dừng ngay khi đạt 100% hạn mức Mobile hoặc sau 3 lượt liên tiếp không tăng điểm.
 
 ## Chạy trên Windows
@@ -15,18 +15,19 @@ Công cụ Python/Selenium tự động tìm kiếm Bing bằng Microsoft Edge �
 Cần **Python 3.10+**, **Microsoft Edge** và kết nối Internet. Tại thư mục repo, bạn có thể double-click `run_windows.bat` hoặc chạy `run_windows.ps1` trong PowerShell (tự tạo venv Windows tại `%LOCALAPPDATA%\ms-rewards-venv` và cài `selenium`):
 
 ```powershell
-# Chạy mặc định: cả PC và Mobile lần lượt cho 3 profile (1, 2, 3), nghỉ 3s mỗi lượt
+# Chạy mặc định: cả PC và Mobile cho TẤT CẢ profile đã có (nghỉ 3s mỗi lượt)
 powershell -ExecutionPolicy Bypass -File ".\run_windows.ps1"
 
 # Nếu repo nằm trong WSL, có thể gọi trực tiếp theo đường dẫn UNC tương ứng:
 # powershell -ExecutionPolicy Bypass -File "\\wsl.localhost\<TenDistro>\duong\dan\ms-rewards-extension\run_windows.ps1"
 
-# Hoặc chạy riêng 1 profile / chỉ Mobile / chỉ PC
-powershell -ExecutionPolicy Bypass -File ".\run_windows.ps1" --mode both --profiles 1
-powershell -ExecutionPolicy Bypass -File ".\run_windows.ps1" --mode mobile --profiles 1 2 3
+# Tạo profile mới hoặc chỉ chạy riêng lẻ một/vài profile
+powershell -ExecutionPolicy Bypass -File ".\run_windows.ps1" --profiles 1
+powershell -ExecutionPolicy Bypass -File ".\run_windows.ps1" --profiles 2 3
+powershell -ExecutionPolicy Bypass -File ".\run_windows.ps1" --mode mobile --profiles 1
 ```
 
-Lần đầu chạy, cửa sổ Edge mở lên cho từng profile để bạn đăng nhập tài khoản Microsoft tương ứng 1 lần; các lần sau script tự động dùng lại phiên đã đăng nhập.
+Các profile được lưu tách biệt tại `%USERPROFILE%\.edge_rewards_profiles\profile_<tên>` nên không xung đột với trình duyệt Edge bạn đang mở. Lần đầu tạo profile mới (ví dụ `--profiles 1`), cửa sổ Edge mở lên để bạn đăng nhập tài khoản Microsoft tương ứng 1 lần; những lần sau chỉ cần chạy không tham số để tự chạy hết tất cả profile đã tạo.
 
 Nếu muốn trỏ trực tiếp vào một profile có sẵn trong `User Data` của Edge (bắt buộc đóng hoàn toàn mọi cửa sổ và tiến trình nền của Edge trước khi chạy):
 
@@ -43,16 +44,20 @@ python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
 
-# Chạy cả PC và Mobile cho 3 profile (mặc định nghỉ 3s, tối đa 40 lượt/chế độ)
-python ms_rewards_farmer.py --mode both --profiles 1 2 3
+# Chạy mặc định: cả PC và Mobile cho TẤT CẢ profile đã có trong ~/.edge_rewards_profiles
+python ms_rewards_farmer.py
 
-# Hoặc chỉ chạy Mobile trên 1 profile mặc định (~/.edge_rewards_profile)
-python ms_rewards_farmer.py --mode mobile --searches 35 --interval 5 --port 0
+# Hoặc tạo / chỉ chạy riêng lẻ các profile cụ thể
+python ms_rewards_farmer.py --profiles 1 2 3
+
+# Hoặc chỉ chạy Mobile cho tất cả profile đã có (nếu chưa có ~/.edge_rewards_profiles thì dùng ~/.edge_rewards_profile)
+python ms_rewards_farmer.py --mode mobile
 ```
 
 ## Cơ chế profile & lưu ý vận hành
 
-- Khi dùng `--profiles 1 2 3`, script lưu tách biệt dữ liệu trình duyệt tại `~/.edge_rewards_profiles/profile_1`, `profile_2`, `profile_3` (hoặc `<--profile>/profile_<tên>` nếu truyền `--profile`).
+- Khi không truyền `--profiles`, script tự quét toàn bộ thư mục con trong `~/.edge_rewards_profiles` (sắp xếp tự nhiên `1, 2, 3, ..., 10`) và chạy lần lượt từng profile; nếu chưa có thư mục nào thì fallback về `~/.edge_rewards_profile`.
+- Khi truyền `--profiles <tên...>`, script chỉ chạy đúng các profile đó (và tự tạo thư mục `~/.edge_rewards_profiles/profile_<tên>` nếu chưa tồn tại).
 - Có thể dùng `--profile /duong/dan/profile` để chọn profile riêng khi chạy 1 tài khoản. Selenium Manager tự tìm hoặc tải EdgeDriver ở lần chạy đầu.
 - Giữ **cả tab tìm kiếm và tab Rewards** mở trong lúc script đang chạy. Nhấn **Ctrl+C** trong Terminal để dừng; script sẽ tự đóng phiên Edge của nó.
 - `--port 0` (mặc định) luôn tạo phiên riêng để áp dụng `mobileEmulation`. Cổng CDP khác chỉ dùng khi kết nối một phiên **desktop** có sẵn (`--mode pc`).

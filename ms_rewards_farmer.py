@@ -228,6 +228,32 @@ def search_query(driver, query):
         print(f"⚠️ Không tìm thấy ô search hoặc lỗi nhập: {e}. Thử mở trực tiếp URL...")
         driver.get(f"https://www.bing.com/search?q={urllib.parse.quote(query)}")
 
+DEFAULT_PROFILES_DIR = os.path.expanduser("~/.edge_rewards_profiles")
+
+
+def natural_sort_key(text):
+    return [int(part) if part.isdigit() else part.lower() for part in re.split(r"(\d+)", text)]
+
+
+def discover_saved_profiles(base_dir):
+    if not os.path.isdir(base_dir):
+        return []
+    targets = []
+    entries = [
+        entry for entry in os.scandir(base_dir)
+        if entry.is_dir() and not entry.name.startswith(".")
+    ]
+    entries.sort(key=lambda entry: natural_sort_key(entry.name))
+    for entry in entries:
+        display_name = re.sub(r"^profile_", "", entry.name, flags=re.IGNORECASE) or entry.name
+        targets.append({
+            "name": display_name,
+            "profile_path": entry.path,
+            "profile_directory": None
+        })
+    return targets
+
+
 def resolve_modes(args, parser):
     if args.mobile and args.mode == "pc":
         parser.error("Không thể dùng --mobile cùng lúc với --mode pc.")
@@ -240,11 +266,20 @@ def resolve_modes(args, parser):
 
 def resolve_profile_targets(args, parser):
     if not args.profiles:
-        label = args.profile_directory or (os.path.basename(os.path.normpath(args.profile)) if args.profile else "default")
+        if args.profile or args.profile_directory:
+            label = args.profile_directory or os.path.basename(os.path.normpath(args.profile))
+            return [{
+                "name": label,
+                "profile_path": args.profile,
+                "profile_directory": args.profile_directory
+            }]
+        discovered = discover_saved_profiles(DEFAULT_PROFILES_DIR)
+        if discovered:
+            return discovered
         return [{
-            "name": label,
-            "profile_path": args.profile,
-            "profile_directory": args.profile_directory
+            "name": "default",
+            "profile_path": None,
+            "profile_directory": None
         }]
 
     if args.profile_directory:
@@ -260,7 +295,7 @@ def resolve_profile_targets(args, parser):
     if not names:
         parser.error("--profiles cần ít nhất một tên/số profile hợp lệ (VD: --profiles 1 2 3).")
 
-    base_dir = args.profile or os.path.expanduser("~/.edge_rewards_profiles")
+    base_dir = args.profile or DEFAULT_PROFILES_DIR
     targets = []
     for name in names:
         safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("_") or "profile"
@@ -417,7 +452,7 @@ def main():
     parser.add_argument("--interval", type=float, default=3.0, help="Thời gian nghỉ giữa các lần tìm kiếm (giây, mặc định: 3.0)")
     parser.add_argument("--port", type=int, default=0, help="0: mở Edge riêng (mặc định); cổng CDP khác: kết nối Edge desktop có sẵn")
     parser.add_argument("--profile", type=str, default=None, help="Đường dẫn thư mục profile Edge (hoặc thư mục gốc khi dùng --profiles)")
-    parser.add_argument("--profiles", nargs="+", default=None, help="Danh sách profile chạy tuần tự (VD: --profiles 1 2 3 hoặc 1,2,3)")
+    parser.add_argument("--profiles", nargs="+", default=None, help="Chỉ định profile chạy riêng lẻ (VD: --profiles 1 2); mặc định tự chạy toàn bộ profile trong ~/.edge_rewards_profiles")
     parser.add_argument("--profile-directory", type=str, default=None, help="Tên thư mục con trong User Data (VD: 'Profile 1') khi dùng 1 profile")
     parser.add_argument("--headless", action="store_true", help="Chạy ẩn (Headless mode)")
     parser.add_argument("--mode", choices=["both", "pc", "mobile"], default=None, help="Chế độ chạy: both (PC rồi Mobile, mặc định), pc, hoặc mobile")

@@ -3,6 +3,7 @@ import importlib.util
 import io
 import os
 from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
@@ -100,7 +101,8 @@ class SessionTests(unittest.TestCase):
         driver.current_window_handle = "search"
         reads = [{"points": value, "limit": 60} for value in points]
         clock = iter(range(1000))
-        with patch.object(farmer.sys, "argv", ["farmer", "--mobile", "--searches", "35"]), \
+        with patch.object(farmer, "DEFAULT_PROFILES_DIR", "/nonexistent_profiles_dir"), \
+                patch.object(farmer.sys, "argv", ["farmer", "--mobile", "--searches", "35"]), \
                 patch.object(farmer, "init_driver", return_value=driver), \
                 patch.object(farmer, "wait_for_user_login", return_value=(points[0], 60)), \
                 patch.object(farmer, "get_mobile_flyout_points", side_effect=reads), \
@@ -131,7 +133,8 @@ class SessionTests(unittest.TestCase):
         self.assertIn("3 lần liên tiếp", output)
 
     def test_driver_startup_failure_is_reported(self):
-        with patch.object(farmer.sys, "argv", ["farmer", "--mobile"]), \
+        with patch.object(farmer, "DEFAULT_PROFILES_DIR", "/nonexistent_profiles_dir"), \
+                patch.object(farmer.sys, "argv", ["farmer", "--mobile"]), \
                 patch.object(farmer, "init_driver", side_effect=RuntimeError("startup failed")), \
                 contextlib.redirect_stdout(io.StringIO()) as output:
             self.assertEqual(farmer.main(), 1)
@@ -141,7 +144,8 @@ class SessionTests(unittest.TestCase):
         driver = Mock()
         driver.current_window_handle = "search"
         driver.switch_to.new_window.side_effect = NoSuchWindowException("closed")
-        with patch.object(farmer.sys, "argv", ["farmer", "--mobile"]), \
+        with patch.object(farmer, "DEFAULT_PROFILES_DIR", "/nonexistent_profiles_dir"), \
+                patch.object(farmer.sys, "argv", ["farmer", "--mobile"]), \
                 patch.object(farmer, "init_driver", return_value=driver), \
                 contextlib.redirect_stdout(io.StringIO()) as output:
             self.assertEqual(farmer.main(), 1)
@@ -202,6 +206,63 @@ class SessionTests(unittest.TestCase):
         for drv in drivers:
             drv.quit.assert_called_once()
         self.assertIn("TỔNG KẾT TẤT CẢ PROFILE", output.getvalue())
+
+    def test_default_runs_all_discovered_profiles_in_natural_order(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for name in ["profile_10", "profile_2", "profile_1", ".hidden"]:
+                os.makedirs(os.path.join(tmpdir, name))
+            Path(os.path.join(tmpdir, "notes.txt")).write_text("ignore", encoding="utf-8")
+
+            calls = []
+
+            def fake_init_driver(**kwargs):
+                drv = Mock()
+                drv.current_window_handle = f"tab-{len(calls)}"
+                calls.append(kwargs)
+                return drv
+
+            clock = iter(range(10000))
+            with patch.object(farmer, "DEFAULT_PROFILES_DIR", tmpdir), \
+                    patch.object(farmer.sys, "argv", ["farmer"]), \
+                    patch.object(farmer, "init_driver", side_effect=fake_init_driver), \
+                    patch.object(farmer, "wait_for_user_login", side_effect=lambda d, mobile=False, **kw: (60, 60) if mobile else (1000, None)), \
+                    patch.object(farmer, "get_rewards_info", return_value={"points": 1003, "isRewardsUser": True, "source": "id_rc"}), \
+                    patch.object(farmer, "search_query"), \
+                    patch.object(farmer.time, "sleep"), \
+                    patch.object(farmer.time, "time", side_effect=lambda: next(clock)), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                result = farmer.main()
+
+        self.assertEqual(result, 0)
+        self.assertEqual([os.path.basename(c["profile_path"]) for c in calls], [
+            "profile_1", "profile_1",
+            "profile_2", "profile_2",
+            "profile_10", "profile_10",
+        ])
+
+    def test_explicit_profile_flag_overrides_auto_discovery(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for name in ["profile_1", "profile_2", "profile_3"]:
+                os.makedirs(os.path.join(tmpdir, name))
+
+            calls = []
+
+            def fake_init_driver(**kwargs):
+                drv = Mock()
+                drv.current_window_handle = f"tab-{len(calls)}"
+                calls.append(kwargs)
+                return drv
+
+            with patch.object(farmer, "DEFAULT_PROFILES_DIR", tmpdir), \
+                    patch.object(farmer.sys, "argv", ["farmer", "--mode", "mobile", "--profiles", "2"]), \
+                    patch.object(farmer, "init_driver", side_effect=fake_init_driver), \
+                    patch.object(farmer, "wait_for_user_login", return_value=(60, 60)), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                result = farmer.main()
+
+        self.assertEqual(result, 0)
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(calls[0]["profile_path"].endswith("profile_2"))
 
 
 if __name__ == "__main__":

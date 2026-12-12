@@ -37,8 +37,8 @@ if (-not (Test-Path $SeleniumPkg)) {
 
 $env:PYTHONUTF8 = "1"
 
-if (-not $FarmerArgs -or $FarmerArgs.Count -eq 0) {
-    $FarmerArgs = @("--mode", "both", "--profiles", "1", "2", "3", "--searches", "40", "--interval", "3")
+if (-not $FarmerArgs) {
+    $FarmerArgs = @()
 }
 
 Write-Host "Dang chay: $VenvPython $FarmerScript $($FarmerArgs -join ' ')"
