@@ -6,7 +6,9 @@ Công cụ Python/Selenium tự động tìm kiếm Bing bằng Google Chrome (h
 
 - 💻 **PC Search:** Tự động gõ từng ký tự vào ô tìm kiếm Bing, xác nhận điểm tăng `+3` trên trang trước khi chuyển từ khóa tiếp theo.
 - 📱 **Mobile Search:** Kích hoạt giả lập thiết bị di động (`mobileEmulation`: Edge Android / Pixel 8, kích thước `412×915`, DPR `2.625`, touch và Client Hints Android) và đọc trực tiếp bộ đếm `X/60` từ `/rewardsapp/flyout`.
-- ⚡ **Chế độ gộp `--mode both` (mặc định):** Chạy xong phần **PC**, đóng trình duyệt rồi tự mở lại cùng profile ở chế độ **Mobile**.
+- ⚡ **Chế độ gộp `--mode both` (mặc định):** Chạy xong phần **PC**, đóng trình duyệt rồi tự mở lại cùng profile ở chế độ **Mobile** (tự bỏ qua pha đã đủ điểm sẵn).
+- 🎁 **Tự bấm Daily Set:** Kiểm tra và bấm các thẻ `+10/+30` chưa tick xanh trên `/rewardsapp/flyout`, đóng tab mở ra và kiểm tra lại tick xanh.
+- 📋 **Báo cáo tổng hợp theo từng profile:** Luôn xuất tổng kết theo từng profile sau khi chạy (dù 1 hay nhiều profile) và lưu HTML tại `~/.ms_rewards_reports/last_report.html`.
 - 👥 **Chạy tất cả profile mặc định:** Tự động quét và chạy tuần tự toàn bộ profile đã tạo trong `~/.chrome_rewards_profiles` (hoặc `~/.edge_rewards_profiles` khi dùng `--browser edge`); chỉ chạy riêng lẻ khi bạn truyền `--profiles ...`.
 - 🛑 **Tự dừng an toàn:** Dừng ngay khi đạt 100% hạn mức Mobile hoặc sau 3 lượt liên tiếp không tăng điểm.
 

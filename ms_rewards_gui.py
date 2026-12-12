@@ -11,14 +11,32 @@ import sys
 import tempfile
 import threading
 import time
+import webbrowser
 from pathlib import Path
 
 import ms_rewards_farmer as farmer
 
 
+def format_cache_badge(cache):
+    if not isinstance(cache, dict):
+        return ""
+    parts = []
+    if cache.get("pc_limit") and cache.get("pc_points") is not None:
+        parts.append(f"PC {cache['pc_points']}/{cache['pc_limit']}")
+    if cache.get("mobile_limit") and cache.get("mobile_points") is not None:
+        parts.append(f"MB {cache['mobile_points']}/{cache['mobile_limit']}")
+    if cache.get("daily_total") and cache.get("daily_completed") is not None:
+        parts.append(f"DS {cache['daily_completed']}/{cache['daily_total']}")
+    return " | ".join(parts)
+
+
 def list_available_profiles(base_dir=None, browser="chrome"):
     target_dir = base_dir or farmer.get_default_profiles_dir(browser)
-    return farmer.discover_saved_profiles(target_dir)
+    profiles = farmer.discover_saved_profiles(target_dir)
+    for item in profiles:
+        cache = farmer.load_daily_profile_cache(item["profile_path"])
+        item["quota_badge"] = format_cache_badge(cache)
+    return profiles
 
 
 def create_profile(name, base_dir=None, browser="chrome"):
@@ -113,11 +131,14 @@ def terminate_process_tree(pid):
 
 
 def parse_quota_log_line(line):
-    match = re.search(r"\[([^\]]+)\]\s+Hạn mức hôm nay:\s*PC\s+(\S+)\s*\|\s*Mobile\s+(\S+)", line or "")
+    match = re.search(r"\[([^\]]+)\]\s+Hạn mức hôm nay:\s*PC\s+(\S+)\s*\|\s*Mobile\s+(\S+)(?:\s*\|\s*Daily Set:\s*(\d+/\d+))?", line or "")
     if not match:
         return None
-    profile_name, pc_part, mob_part = match.groups()
-    return profile_name, f"PC {pc_part} | MB {mob_part}"
+    profile_name, pc_part, mob_part, ds_part = match.groups()
+    badge = f"PC {pc_part} | MB {mob_part}"
+    if ds_part:
+        badge += f" | DS {ds_part}"
+    return profile_name, badge
 
 
 def build_farmer_command(
@@ -130,6 +151,7 @@ def build_farmer_command(
     headless=False,
     login_only=False,
     check_quota=False,
+    daily_set=True,
     frozen=False,
     stop_file=None,
     browser="chrome",
@@ -137,8 +159,8 @@ def build_farmer_command(
     profiles = [p.strip() for p in selected_profiles if p and p.strip()]
     if not profiles:
         raise ValueError("Vui lòng chọn ít nhất 1 profile để chạy.")
-    if mode not in {"both", "pc", "mobile"}:
-        raise ValueError("Chế độ chạy phải là both, pc hoặc mobile.")
+    if mode not in {"both", "pc", "mobile", "daily"}:
+        raise ValueError("Chế độ chạy phải là both, pc, mobile hoặc daily.")
     if browser not in {"edge", "chrome"}:
         raise ValueError("Trình duyệt phải là edge hoặc chrome.")
     if searches <= 0:
@@ -168,6 +190,8 @@ def build_farmer_command(
             "--interval",
             str(interval),
         ])
+        if not daily_set and mode != "daily":
+            cmd.append("--no-daily-set")
     if headless and not login_only:
         cmd.append("--headless")
     if stop_file:
@@ -198,6 +222,7 @@ def launch_gui():
             self.mode_var = tk.StringVar(value="both")
             self.searches_var = tk.StringVar(value="40")
             self.interval_var = tk.StringVar(value="3")
+            self.daily_set_var = tk.BooleanVar(value=True)
             self.headless_var = tk.BooleanVar(value=False)
             self.status_var = tk.StringVar(value="Sẵn sàng")
 
@@ -258,17 +283,19 @@ def launch_gui():
                 ("Cả hai (PC 90đ + Mobile 60đ)", "both"),
                 ("Chỉ PC (90 điểm)", "pc"),
                 ("Chỉ Mobile (60 điểm)", "mobile"),
+                ("Chỉ Daily Set (flyout)", "daily"),
             ]:
                 ttk.Radiobutton(opts_card, text=label, value=val, variable=self.mode_var).pack(anchor="w", pady=1)
 
             grid_opts = ttk.Frame(opts_card)
-            grid_opts.pack(fill="x", pady=(10, 6))
+            grid_opts.pack(fill="x", pady=(8, 4))
             ttk.Label(grid_opts, text="Số lượt tối đa / chế độ:").grid(row=0, column=0, sticky="w", pady=2)
             ttk.Spinbox(grid_opts, from_=1, to=100, textvariable=self.searches_var, width=8).grid(row=0, column=1, sticky="e", padx=(8, 0))
             ttk.Label(grid_opts, text="Nghỉ giữa lượt (giây):").grid(row=1, column=0, sticky="w", pady=2)
             ttk.Spinbox(grid_opts, from_=1, to=60, increment=0.5, textvariable=self.interval_var, width=8).grid(row=1, column=1, sticky="e", padx=(8, 0))
 
-            ttk.Checkbutton(opts_card, text="Chạy ẩn (Headless)", variable=self.headless_var).pack(anchor="w", pady=(4, 0))
+            ttk.Checkbutton(opts_card, text="Tự bấm Daily Set (+10/+30 trên flyout)", variable=self.daily_set_var).pack(anchor="w", pady=(4, 0))
+            ttk.Checkbutton(opts_card, text="Chạy ẩn (Headless)", variable=self.headless_var).pack(anchor="w", pady=(2, 0))
             ttk.Label(
                 opts_card,
                 text=f"Thư mục profile: {farmer.get_default_profiles_dir('chrome')}",
@@ -324,6 +351,7 @@ def launch_gui():
             )
             self.stop_btn.pack(side="left", padx=(0, 6))
 
+            ttk.Button(action_bar, text="📄 Mở Report", command=self.open_last_report).pack(side="left", padx=(0, 6))
             ttk.Button(action_bar, text="Xoá log", command=self.clear_logs).pack(side="left")
             ttk.Label(action_bar, textvariable=self.status_var).pack(side="right")
 
@@ -361,7 +389,11 @@ def launch_gui():
                     var = tk.BooleanVar(value=checked)
                     var.trace_add("write", lambda *_args: self._update_selection_status())
                     self.profile_vars[name] = var
-                    badge = f" — {self.quota_cache[name]}" if name in self.quota_cache else ""
+                    disk_badge = item.get("quota_badge") or ""
+                    if disk_badge:
+                        self.quota_cache[name] = disk_badge
+                    badge_text = self.quota_cache.get(name) or ""
+                    badge = f" — {badge_text}" if badge_text else ""
                     cb = ttk.Checkbutton(
                         self.profile_list_frame,
                         text=f"Profile {name}  ({os.path.basename(item['profile_path'])}){badge}",
@@ -493,6 +525,7 @@ def launch_gui():
                     searches=searches,
                     interval=interval,
                     headless=self.headless_var.get(),
+                    daily_set=self.daily_set_var.get(),
                     login_only=False,
                 )
             except ValueError as exc:
@@ -609,6 +642,13 @@ def launch_gui():
             self.log_text.configure(state="normal")
             self.log_text.delete("1.0", "end")
             self.log_text.configure(state="disabled")
+
+        def open_last_report(self):
+            report_path = Path(farmer.DEFAULT_REPORTS_DIR) / "last_report.html"
+            if not report_path.is_file():
+                messagebox.showinfo("Chưa có báo cáo", f"Chưa tìm thấy báo cáo tại:\n{report_path}\nHãy chạy ít nhất 1 lượt để tạo báo cáo.")
+                return
+            webbrowser.open(report_path.as_uri())
 
         def _append_log(self, text):
             self.log_text.configure(state="normal")

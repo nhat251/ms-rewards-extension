@@ -1,6 +1,7 @@
 import contextlib
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import sys
@@ -100,7 +101,7 @@ class DriverTests(unittest.TestCase):
         with patch.object(farmer.webdriver, "Edge") as edge, contextlib.redirect_stdout(io.StringIO()):
             farmer.init_driver(profile_path="/tmp/edge-data", profile_directory="Profile 1")
         options = edge.call_args.kwargs["options"]
-        self.assertIn("--user-data-dir=/tmp/edge-data", options.arguments)
+        self.assertIn(f"--user-data-dir={os.path.normpath('/tmp/edge-data')}", options.arguments)
         self.assertIn("--profile-directory=Profile 1", options.arguments)
 
     def test_chrome_mobile_uses_chrome_driver_without_edge_sso_flags(self):
@@ -206,7 +207,11 @@ class SessionTests(unittest.TestCase):
             return (60, 60) if mobile else (1000, None)
 
         clock = iter(range(5000))
-        with patch.object(farmer.sys, "argv", ["farmer", "--mode", "both", "--profiles", "1", "2,3", "--searches", "1"]), \
+        with tempfile.TemporaryDirectory() as profiles_dir, \
+                tempfile.TemporaryDirectory() as report_dir, \
+                patch.object(farmer, "DEFAULT_CHROME_PROFILES_DIR", profiles_dir), \
+                patch.object(farmer, "DEFAULT_REPORTS_DIR", report_dir), \
+                patch.object(farmer.sys, "argv", ["farmer", "--mode", "both", "--profiles", "1", "2,3", "--searches", "1"]), \
                 patch.object(farmer, "init_driver", side_effect=fake_init_driver), \
                 patch.object(farmer, "wait_for_user_login", side_effect=fake_wait_for_login), \
                 patch.object(farmer, "get_rewards_info", return_value={"points": 1003, "isRewardsUser": True, "source": "id_rc"}), \
@@ -224,7 +229,7 @@ class SessionTests(unittest.TestCase):
             self.assertTrue(call_kwargs["profile_path"].endswith(suffix))
         for drv in drivers:
             drv.quit.assert_called_once()
-        self.assertIn("TỔNG KẾT TẤT CẢ PROFILE", output.getvalue())
+        self.assertIn("BÁO CÁO TỔNG HỢP THEO TỪNG PROFILE", output.getvalue())
 
     def test_default_runs_all_discovered_profiles_in_natural_order(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -461,10 +466,15 @@ class GuiHelperTests(unittest.TestCase):
             gui.parse_quota_log_line("📊 [1] Hạn mức hôm nay: PC 90/90 | Mobile 60/60 | Tổng: 12,535 pts"),
             ("1", "PC 90/90 | MB 60/60"),
         )
+        self.assertEqual(
+            gui.parse_quota_log_line("📊 [1] Hạn mức hôm nay: PC 90/90 | Mobile 60/60 | Daily Set: 1/3 (10/40đ) | Tổng: 12,535 pts"),
+            ("1", "PC 90/90 | MB 60/60 | DS 1/3"),
+        )
 
 
 class QuotaTests(unittest.TestCase):
     def test_parse_dashboard_userinfo_ignores_edge_bonus_and_validates(self):
+        today_key = farmer.datetime.now().strftime("%m/%d/%Y")
         payload = {
             "dashboard": {
                 "userStatus": {
@@ -479,6 +489,12 @@ class QuotaTests(unittest.TestCase):
                         ],
                     },
                 },
+                "dailySetPromotions": {
+                    today_key: [
+                        {"title": "Daily Link", "destinationUrl": "https://www.bing.com/search?q=a", "pointProgress": 10, "pointProgressMax": 10, "complete": True},
+                        {"title": "Daily Quiz", "destinationUrl": "https://www.bing.com/search?q=b", "pointProgress": 0, "pointProgressMax": 30, "complete": False},
+                    ]
+                },
                 "userInfo": {"isRewardsUser": True},
             }
         }
@@ -487,6 +503,10 @@ class QuotaTests(unittest.TestCase):
         self.assertEqual(parsed["pc_limit"], 90)
         self.assertEqual(parsed["mobile_points"], 45)
         self.assertEqual(parsed["mobile_limit"], 60)
+        self.assertEqual(parsed["daily_completed"], 1)
+        self.assertEqual(parsed["daily_total"], 2)
+        self.assertEqual(parsed["daily_earned"], 10)
+        self.assertEqual(parsed["daily_max"], 40)
         self.assertEqual(parsed["balance"], 12535)
 
         self.assertIsNone(farmer.parse_dashboard_userinfo({"userInfo": {"isRewardsUser": False}, "userStatus": {"counters": {"pcSearch": [{"pointProgress": 0, "pointProgressMax": 90}]}}}))
@@ -523,6 +543,7 @@ class QuotaTests(unittest.TestCase):
                 patch.object(farmer, "wait_for_user_login", return_value=(12535, None)), \
                 patch.object(farmer, "get_rewards_quota", return_value=quota), \
                 patch.object(farmer, "search_query") as search, \
+                patch.object(farmer.time, "sleep"), \
                 contextlib.redirect_stdout(io.StringIO()) as output:
             result = farmer.main()
         self.assertEqual(result, 0)
@@ -566,6 +587,7 @@ class QuotaTests(unittest.TestCase):
                 patch.object(farmer, "init_driver", return_value=driver), \
                 patch.object(farmer, "get_rewards_quota", return_value=quota), \
                 patch.object(farmer, "search_query") as search, \
+                patch.object(farmer.time, "sleep"), \
                 contextlib.redirect_stdout(io.StringIO()) as output:
             result = farmer.main()
         self.assertEqual(result, 0)
@@ -606,6 +628,397 @@ class QuotaTests(unittest.TestCase):
         fallback_info.assert_not_called()
         self.assertIn("87/90 -> 90/90", output.getvalue())
         driver.quit.assert_called_once()
+
+
+class ReportAndDailySetTests(unittest.TestCase):
+    def test_aggregate_and_format_report_for_single_and_multiple_profiles(self):
+        single = [
+            {
+                "exit_code": 0,
+                "profile": "1",
+                "mode": "PC",
+                "success_count": 30,
+                "points": 90,
+                "limit": 90,
+                "known_quota": {"pc_points": 90, "pc_limit": 90, "mobile_points": 0, "mobile_limit": 60, "balance": 12000},
+                "daily_set": {"completed": 3, "attempted": 3, "earned": 30, "already_done": False},
+            }
+        ]
+        rows_single = farmer.aggregate_profile_reports(single)
+        self.assertEqual(len(rows_single), 1)
+        text_single = farmer.format_profile_report(rows_single)
+        self.assertIn("Profile [1]", text_single)
+        self.assertIn("90/90 (+30 lượt)", text_single)
+        self.assertIn("3/3 (+30đ)", text_single)
+
+        multi = [
+            {"exit_code": 0, "profile": "1", "mode": "PC", "success_count": 0, "points": 90, "limit": 90, "skipped": True, "known_quota": {"pc_points": 90, "pc_limit": 90, "mobile_points": 60, "mobile_limit": 60, "balance": 12535}},
+            {"exit_code": 0, "profile": "1", "mode": "Mobile (Skip)", "success_count": 0, "points": 60, "limit": 60, "skipped": True},
+            {"exit_code": 0, "profile": "2", "mode": "PC", "success_count": 10, "points": 90, "limit": 90, "daily_set": {"already_done": True}},
+            {"exit_code": 0, "profile": "2", "mode": "Mobile", "success_count": 20, "points": 60, "limit": 60},
+        ]
+        rows_multi = farmer.aggregate_profile_reports(multi)
+        self.assertEqual([r["profile"] for r in rows_multi], ["1", "2"])
+        text_multi = farmer.format_profile_report(rows_multi)
+        self.assertIn("90/90 (Đã đủ sẵn)", text_multi)
+        self.assertIn("60/60 (Đã đủ sẵn)", text_multi)
+        self.assertIn("Đã xong sẵn", text_multi)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            html_path = farmer.save_html_report(rows_multi, output_dir=tmpdir)
+            self.assertTrue(os.path.isfile(html_path))
+            content = Path(html_path).read_text(encoding="utf-8")
+            self.assertIn("Báo cáo Microsoft Rewards theo Profile", content)
+            self.assertIn("90/90 (Đã đủ sẵn)", content)
+
+    def test_complete_flyout_daily_set_clicks_closes_tab_and_verifies_green_tick(self):
+        driver = Mock()
+        type(driver).window_handles = PropertyMock(
+            side_effect=[
+                ["search", "flyout"],
+                ["search", "flyout", "daily-1"],
+                ["search", "flyout"],
+                ["search", "flyout", "daily-2"],
+            ]
+        )
+        scans = [
+            {"hasContent": True, "totalCards": 2, "pending": [{"title": "Miami Beachy", "points": 10}, {"title": "Casablanca?", "points": 30}]},
+            {"hasContent": True, "totalCards": 2, "pending": [{"title": "Casablanca?", "points": 30}]},
+            {"hasContent": True, "totalCards": 2, "pending": [{"title": "Casablanca?", "points": 30}]},
+        ]
+        with patch.object(farmer, "fetch_dashboard_quota", return_value=None), \
+                patch.object(farmer, "scan_flyout_daily_set_cards", side_effect=scans), \
+                patch.object(farmer, "click_flyout_card_by_title", return_value=True) as click_card, \
+                patch.object(farmer, "handle_daily_set_opened_tab", side_effect=["link", "quiz"]), \
+                patch.object(farmer.time, "sleep"), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            res = farmer.complete_flyout_daily_set(driver, search_tab="search", flyout_tab="flyout")
+
+        self.assertEqual(click_card.call_count, 2)
+        self.assertEqual(res["completed"], 1)
+        self.assertEqual(res["attempted"], 2)
+        self.assertEqual(res["remaining"], 1)
+        self.assertEqual(res["earned"], 10)
+        self.assertIn("Đã tick xanh", output.getvalue())
+        self.assertIn("Chưa tick xanh", output.getvalue())
+        self.assertEqual(driver.close.call_count, 2)
+
+    def test_complete_flyout_daily_set_uses_dashboard_api_and_opens_pending_urls(self):
+        driver = Mock()
+        type(driver).window_handles = PropertyMock(
+            side_effect=[
+                ["search", "earn"],
+                ["search", "earn", "daily-1"],
+            ]
+        )
+        initial = {
+            "daily_items": [
+                {"title": "Card Done", "url": "https://bing.com/1", "points": 10, "complete": True},
+                {"title": "Card Todo", "url": "https://bing.com/2", "points": 10, "complete": False},
+            ]
+        }
+        after = {
+            "daily_items": [
+                {"title": "Card Done", "url": "https://bing.com/1", "points": 10, "complete": True},
+                {"title": "Card Todo", "url": "https://bing.com/2", "points": 10, "complete": True},
+            ]
+        }
+        with patch.object(farmer, "fetch_dashboard_quota", side_effect=[initial, after]), \
+                patch.object(farmer, "click_flyout_card_by_title", return_value=False), \
+                patch.object(farmer, "handle_daily_set_opened_tab", return_value="link"), \
+                patch.object(farmer.time, "sleep"), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            res = farmer.complete_flyout_daily_set(driver, search_tab="search", flyout_tab="earn")
+
+        driver.get.assert_called_with("https://bing.com/2")
+        self.assertEqual(res["completed"], 1)
+        self.assertEqual(res["remaining"], 0)
+        self.assertEqual(res["earned"], 10)
+        self.assertIn("Đã tick xanh", output.getvalue())
+
+    def test_empty_flyout_scan_does_not_falsely_report_all_done(self):
+        driver = Mock()
+        with patch.object(farmer, "fetch_dashboard_quota", return_value=None), \
+                patch.object(farmer, "scan_flyout_daily_set_cards", return_value={"hasContent": True, "totalCards": 0, "pending": []}), \
+                patch.object(farmer.time, "sleep"), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            res = farmer.complete_flyout_daily_set(driver, search_tab="search", flyout_tab="flyout")
+        self.assertIsNone(res)
+        self.assertIn("Không đọc được", output.getvalue())
+
+    def test_daily_mode_runs_daily_set_only_and_prints_report(self):
+        driver = Mock()
+        driver.current_window_handle = "tab-1"
+        daily_res = {"completed": 3, "attempted": 3, "remaining": 0, "earned": 50, "already_done": False, "details": []}
+        with tempfile.TemporaryDirectory() as report_dir, \
+                patch.object(farmer, "DEFAULT_CHROME_PROFILES_DIR", "/nonexistent_profiles_dir"), \
+                patch.object(farmer, "DEFAULT_REPORTS_DIR", report_dir), \
+                patch.object(farmer.sys, "argv", ["farmer", "--mode", "daily"]), \
+                patch.object(farmer, "init_driver", return_value=driver), \
+                patch.object(farmer, "wait_for_user_login", return_value=(12500, None)), \
+                patch.object(farmer, "complete_flyout_daily_set", return_value=daily_res) as run_daily, \
+                patch.object(farmer, "get_rewards_quota", return_value={"pc_points": 90, "pc_limit": 90, "mobile_points": 60, "mobile_limit": 60, "balance": 12550}), \
+                patch.object(farmer, "search_query") as search, \
+                patch.object(farmer.time, "sleep"), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            result = farmer.main()
+            self.assertEqual(result, 0)
+            run_daily.assert_called_once()
+            search.assert_not_called()
+            driver.quit.assert_called_once()
+            self.assertIn("Daily Set: 3/3 (+50đ)", output.getvalue())
+            self.assertTrue(os.path.isfile(os.path.join(report_dir, "last_report.html")))
+
+    def test_gui_daily_set_and_daily_mode_commands(self):
+        no_daily = gui.build_farmer_command(
+            python_executable="python",
+            script_path="ms_rewards_farmer.py",
+            selected_profiles=["1"],
+            mode="pc",
+            daily_set=False,
+        )
+        self.assertIn("--no-daily-set", no_daily)
+
+        daily_only = gui.build_farmer_command(
+            python_executable="python",
+            script_path="ms_rewards_farmer.py",
+            selected_profiles=["1"],
+            mode="daily",
+            daily_set=False,
+        )
+        self.assertIn("--mode", daily_only)
+        self.assertIn("daily", daily_only)
+        self.assertNotIn("--no-daily-set", daily_only)
+
+
+class DailyCacheTests(unittest.TestCase):
+    def test_save_and_load_daily_cache_expires_on_different_day(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            profile_dir = os.path.join(tmpdir, "profile_1")
+            farmer.update_daily_profile_cache(
+                profile_dir,
+                known_quota={
+                    "pc_points": 90,
+                    "pc_limit": 90,
+                    "mobile_points": 30,
+                    "mobile_limit": 60,
+                    "balance": 10000,
+                },
+            )
+            farmer.update_daily_profile_cache(
+                profile_dir,
+                known_quota={"mobile_points": 60, "mobile_limit": 60},
+                daily_set={"done_count": 3, "total": 3},
+            )
+            loaded = farmer.load_daily_profile_cache(profile_dir)
+            self.assertEqual(loaded["pc_points"], 90)
+            self.assertEqual(loaded["mobile_points"], 60)
+            self.assertEqual(loaded["daily_completed"], 3)
+            self.assertEqual(loaded["daily_total"], 3)
+
+            profiles = gui.list_available_profiles(base_dir=tmpdir)
+            self.assertEqual(profiles[0]["quota_badge"], "PC 90/90 | MB 60/60 | DS 3/3")
+
+            cache_file = Path(profile_dir) / farmer.DAILY_CACHE_FILENAME
+            raw = json.loads(cache_file.read_text(encoding="utf-8"))
+            raw["date"] = "2020-01-01"
+            cache_file.write_text(json.dumps(raw), encoding="utf-8")
+            self.assertIsNone(farmer.load_daily_profile_cache(profile_dir))
+            profiles_next_day = gui.list_available_profiles(base_dir=tmpdir)
+            self.assertEqual(profiles_next_day[0]["quota_badge"], "")
+
+    def test_main_skips_browser_completely_when_today_cache_is_full(self):
+        with tempfile.TemporaryDirectory() as profiles_dir, tempfile.TemporaryDirectory() as report_dir:
+            p1 = os.path.join(profiles_dir, "profile_1")
+            farmer.update_daily_profile_cache(
+                p1,
+                known_quota={
+                    "pc_points": 90,
+                    "pc_limit": 90,
+                    "mobile_points": 60,
+                    "mobile_limit": 60,
+                    "daily_completed": 3,
+                    "daily_total": 3,
+                    "balance": 12535,
+                },
+            )
+            with patch.object(farmer, "DEFAULT_CHROME_PROFILES_DIR", profiles_dir), \
+                    patch.object(farmer, "DEFAULT_REPORTS_DIR", report_dir), \
+                    patch.object(farmer.sys, "argv", ["farmer", "--mode", "both"]), \
+                    patch.object(farmer, "init_driver") as init, \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                result = farmer.main()
+
+            self.assertEqual(result, 0)
+            init.assert_not_called()
+            self.assertIn("90/90 (Đã đủ sẵn)", output.getvalue())
+            self.assertIn("60/60 (Đã đủ sẵn)", output.getvalue())
+
+    def test_check_quota_ignores_disk_cache_and_updates_it(self):
+        driver = Mock()
+        driver.current_window_handle = "tab-1"
+        fresh_quota = {
+            "pc_points": 45,
+            "pc_limit": 90,
+            "mobile_points": 60,
+            "mobile_limit": 60,
+            "daily_completed": 2,
+            "daily_total": 3,
+            "daily_earned": 20,
+            "daily_max": 50,
+            "balance": 5500,
+            "source": "rewards_api",
+        }
+        with tempfile.TemporaryDirectory() as profiles_dir, tempfile.TemporaryDirectory() as report_dir:
+            p1 = os.path.join(profiles_dir, "profile_1")
+            farmer.update_daily_profile_cache(
+                p1,
+                known_quota={"pc_points": 90, "pc_limit": 90, "mobile_points": 60, "mobile_limit": 60},
+            )
+            with patch.object(farmer, "DEFAULT_CHROME_PROFILES_DIR", profiles_dir), \
+                    patch.object(farmer, "DEFAULT_REPORTS_DIR", report_dir), \
+                    patch.object(farmer.sys, "argv", ["farmer", "--check-quota"]), \
+                    patch.object(farmer, "init_driver", return_value=driver) as init, \
+                    patch.object(farmer, "get_rewards_quota", return_value=fresh_quota), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                result = farmer.main()
+
+            self.assertEqual(result, 0)
+            init.assert_called_once()
+            loaded = farmer.load_daily_profile_cache(p1)
+            self.assertEqual(loaded["pc_points"], 45)
+            self.assertEqual(loaded["daily_completed"], 2)
+
+    def test_parse_dashboard_userinfo_merges_toplevel_userstatus_and_nested_dashboard(self):
+        today_key = farmer.datetime.now().strftime("%m/%d/%Y")
+        payload = {
+            "userStatus": {
+                "availablePoints": 9876,
+                "counters": {
+                    "pcSearch": [{"pointProgress": 30, "pointProgressMax": 90}],
+                    "mobileSearch": [{"pointProgress": 0, "pointProgressMax": 60}],
+                },
+            },
+            "dashboard": {
+                "dailySetPromotions": {
+                    today_key: [
+                        {"title": "Card 1", "destinationUrl": "https://bing.com/1", "pointProgress": 0, "pointProgressMax": 10, "complete": "false"},
+                        {"title": "Card 2", "destinationUrl": "https://bing.com/2", "pointProgress": 0, "pointProgressMax": 30, "complete": False},
+                        {"title": "Card 3", "destinationUrl": "https://bing.com/3", "pointProgress": 10, "pointProgressMax": 10, "complete": True},
+                    ]
+                }
+            },
+            "userInfo": {"isRewardsUser": True},
+        }
+        parsed = farmer.parse_dashboard_userinfo(payload)
+        self.assertEqual(parsed["pc_points"], 30)
+        self.assertEqual(parsed["mobile_points"], 0)
+        self.assertEqual(parsed["balance"], 9876)
+        self.assertEqual(parsed["daily_total"], 3)
+        self.assertEqual(parsed["daily_completed"], 1)
+        self.assertFalse(parsed["daily_items"][0]["complete"])
+
+    def test_fetch_dashboard_quota_falls_back_to_rewards_home_for_daily_set(self):
+        today_key = farmer.datetime.now().strftime("%m/%d/%Y")
+        earn_payload = {
+            "userStatus": {
+                "availablePoints": 1500,
+                "counters": {
+                    "pcSearch": [{"pointProgress": 90, "pointProgressMax": 90}],
+                    "mobileSearch": [{"pointProgress": 60, "pointProgressMax": 60}],
+                },
+            }
+        }
+        home_payload = {
+            "dashboard": {
+                "dailySetPromotions": {
+                    today_key: [
+                        {"title": "D1", "destinationUrl": "https://bing.com/1", "pointProgress": 0, "pointProgressMax": 10, "complete": False},
+                        {"title": "D2", "destinationUrl": "https://bing.com/2", "pointProgress": 0, "pointProgressMax": 30, "complete": False},
+                        {"title": "D3", "destinationUrl": "https://bing.com/3", "pointProgress": 0, "pointProgressMax": 10, "complete": False},
+                    ]
+                }
+            }
+        }
+        driver = Mock()
+        driver.execute_script.side_effect = [earn_payload, home_payload]
+        with patch.object(farmer.time, "sleep"):
+            quota = farmer.fetch_dashboard_quota(driver, rewards_tab="earn", return_tab="search", allow_dom_fallback=False)
+
+        self.assertEqual([c.args[0] for c in driver.get.call_args_list], ["https://rewards.bing.com/earn", "https://rewards.bing.com/"])
+        self.assertEqual(quota["pc_points"], 90)
+        self.assertEqual(quota["daily_total"], 3)
+        self.assertEqual(quota["daily_completed"], 0)
+
+    def test_flyout_zero_completed_cards_does_not_report_done_and_three_ticks_reports_three(self):
+        driver = Mock()
+        with patch.object(farmer, "fetch_dashboard_quota", return_value=None), \
+                patch.object(farmer, "scan_flyout_daily_set_cards", return_value={"hasContent": True, "totalCards": 0, "completedCards": 0, "pending": []}), \
+                patch.object(farmer.time, "sleep"), \
+                contextlib.redirect_stdout(io.StringIO()) as out_none:
+            res_none = farmer.complete_flyout_daily_set(driver, search_tab="search", flyout_tab="flyout")
+        self.assertIsNone(res_none)
+        self.assertNotIn("Đã hoàn thành sẵn", out_none.getvalue())
+
+        with patch.object(farmer, "fetch_dashboard_quota", return_value=None), \
+                patch.object(farmer, "scan_flyout_daily_set_cards", return_value={"hasContent": True, "totalCards": 3, "completedCards": 3, "pending": []}), \
+                patch.object(farmer.time, "sleep"), \
+                contextlib.redirect_stdout(io.StringIO()) as out_done:
+            res_done = farmer.complete_flyout_daily_set(driver, search_tab="search", flyout_tab="flyout")
+        self.assertEqual(res_done["done_count"], 3)
+        self.assertEqual(res_done["total"], 3)
+        self.assertTrue(res_done["already_done"])
+        self.assertIn("3/3", out_done.getvalue())
+
+    def test_complete_flyout_daily_set_handles_awesome_all_completed_after_last_card(self):
+        driver = Mock()
+        type(driver).window_handles = PropertyMock(
+            side_effect=[
+                ["search", "flyout"],
+                ["search", "flyout"],
+            ]
+        )
+        initial = {
+            "hasContent": True,
+            "totalCards": 3,
+            "completedCards": 2,
+            "pending": [{"title": "Miami Beachy Holiday Vibes", "points": 10}],
+        }
+        awesome = {
+            "hasContent": True,
+            "totalCards": 3,
+            "completedCards": 3,
+            "pending": [],
+            "allCompleted": True,
+        }
+        with patch.object(farmer, "scan_flyout_daily_set_cards", side_effect=[initial, awesome]), \
+                patch.object(farmer, "click_flyout_card_by_title", return_value=True), \
+                patch.object(farmer, "handle_daily_set_opened_tab", return_value="link"), \
+                patch.object(farmer.time, "sleep"), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            res = farmer.complete_flyout_daily_set(driver, search_tab="search", flyout_tab="flyout")
+
+        self.assertEqual(res["completed"], 1)
+        self.assertEqual(res["remaining"], 0)
+        self.assertEqual(res["done_count"], 3)
+        self.assertEqual(res["total"], 3)
+        self.assertIn("Đã tick xanh", out.getvalue())
+
+    def test_format_quota_summary_without_daily_earned_points(self):
+        quota = {
+            "pc_points": 90,
+            "pc_limit": 90,
+            "mobile_points": 60,
+            "mobile_limit": 60,
+            "daily_completed": 1,
+            "daily_total": 3,
+        }
+        summary = farmer.format_quota_summary("du", quota)
+        self.assertEqual(summary, "📊 [du] Hạn mức hôm nay: PC 90/90 | Mobile 60/60 | Daily Set: 1/3")
+        rows = farmer.aggregate_profile_reports([
+            {"exit_code": 0, "profile": "du", "mode": "Quota", "success_count": 0, "points": None, "limit": None, "known_quota": quota}
+        ])
+        self.assertIn("Daily Set: 1/3", farmer.format_profile_report(rows))
 
 
 if __name__ == "__main__":

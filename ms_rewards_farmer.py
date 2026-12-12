@@ -4,6 +4,8 @@ Microsoft Rewards Bing Search Automation Script
 Tự động tìm kiếm trên Bing bằng Microsoft Edge, kiểm tra tăng điểm +3 trước khi tiếp tục.
 """
 
+import html
+import json
 import os
 import sys
 import time
@@ -12,6 +14,7 @@ import argparse
 import re
 import urllib.request
 import urllib.parse
+from datetime import datetime
 
 # Đảm bảo unbuffered stdout/stderr khi chạy nền để log realtime
 try:
@@ -218,29 +221,107 @@ def _extract_counter_pair(items):
     return int(chosen["pointProgress"]), int(chosen["pointProgressMax"])
 
 
+def _extract_daily_set_items(daily_promos):
+    if not isinstance(daily_promos, dict) or not daily_promos:
+        return []
+    now = datetime.now()
+    candidates = [
+        now.strftime("%m/%d/%Y"),
+        f"{now.month}/{now.day}/{now.year}",
+        now.strftime("%Y-%m-%d"),
+    ]
+    chosen_list = None
+    for key in candidates:
+        if isinstance(daily_promos.get(key), list):
+            chosen_list = daily_promos[key]
+            break
+    if chosen_list is None:
+        dated_keys = []
+        for k, val in daily_promos.items():
+            if not isinstance(val, list):
+                continue
+            date_part = str(k).strip().split(" ")[0]
+            for fmt in ("%m/%d/%Y", "%Y-%m-%d"):
+                try:
+                    dt = datetime.strptime(date_part, fmt)
+                    dated_keys.append((dt, val))
+                    break
+                except ValueError:
+                    pass
+        if dated_keys:
+            dated_keys.sort(key=lambda pair: pair[0])
+            past_or_today = [pair for pair in dated_keys if pair[0].date() <= now.date()]
+            chosen_list = (past_or_today[-1] if past_or_today else dated_keys[-1])[1]
+    if not isinstance(chosen_list, list):
+        return []
+
+    items = []
+    for raw in chosen_list:
+        if not isinstance(raw, dict):
+            continue
+        title = str(raw.get("title") or "").strip()
+        url = str(raw.get("destinationUrl") or raw.get("url") or "").strip()
+        pts_max = raw.get("pointProgressMax")
+        pts_prog = raw.get("pointProgress")
+        pts = int(pts_max) if isinstance(pts_max, (int, float)) else 0
+        prog = int(pts_prog) if isinstance(pts_prog, (int, float)) else 0
+        raw_complete = raw.get("complete")
+        is_complete = raw_complete is True or (isinstance(raw_complete, str) and raw_complete.strip().lower() == "true")
+        complete = is_complete or (pts > 0 and prog >= pts)
+        if title or url:
+            items.append({
+                "title": title or "Daily Set",
+                "url": url,
+                "points": pts,
+                "progress": prog,
+                "complete": complete,
+            })
+    return items
+
+
+def _pick_non_empty_dict(candidates, preferred_key=None):
+    dicts = [c for c in candidates if isinstance(c, dict) and c]
+    if preferred_key:
+        for d in dicts:
+            if preferred_key in d and d[preferred_key] is not None:
+                return d
+    return dicts[0] if dicts else {}
+
+
 def parse_dashboard_userinfo(data):
     if not isinstance(data, dict):
         return None
-    root = data.get("dashboard") if isinstance(data.get("dashboard"), dict) else data
-    user_status = root.get("userStatus") if isinstance(root.get("userStatus"), dict) else {}
+    dashboard = data.get("dashboard") if isinstance(data.get("dashboard"), dict) else {}
+    user_status = _pick_non_empty_dict([data.get("userStatus"), dashboard.get("userStatus")], preferred_key="counters")
     counters = user_status.get("counters") if isinstance(user_status.get("counters"), dict) else {}
 
     pc_pts, pc_max = _extract_counter_pair(counters.get("pcSearch"))
     mob_pts, mob_max = _extract_counter_pair(counters.get("mobileSearch"))
-    if pc_max is None and mob_max is None:
+    daily_promos = _pick_non_empty_dict([dashboard.get("dailySetPromotions"), data.get("dailySetPromotions")])
+    daily_items = _extract_daily_set_items(daily_promos)
+    if pc_max is None and mob_max is None and not daily_items:
         return None
 
-    user_info = root.get("userInfo") if isinstance(root.get("userInfo"), dict) else {}
-    is_user = user_info.get("isRewardsUser")
-    if is_user is False:
+    user_info = _pick_non_empty_dict([data.get("userInfo"), dashboard.get("userInfo")], preferred_key="isRewardsUser")
+    if user_info.get("isRewardsUser") is False:
         return None
 
     balance = user_status.get("availablePoints")
+    daily_completed = sum(1 for item in daily_items if item["complete"]) if daily_items else None
+    daily_total = len(daily_items) if daily_items else None
+    daily_earned = sum(item["points"] for item in daily_items if item["complete"]) if daily_items else None
+    daily_max = sum(item["points"] for item in daily_items) if daily_items else None
+
     return {
         "pc_points": pc_pts,
         "pc_limit": pc_max,
         "mobile_points": mob_pts,
         "mobile_limit": mob_max,
+        "daily_items": daily_items,
+        "daily_completed": daily_completed,
+        "daily_total": daily_total,
+        "daily_earned": daily_earned,
+        "daily_max": daily_max,
         "balance": int(balance) if isinstance(balance, (int, float)) else None,
         "isRewardsUser": True,
         "source": "rewards_api",
@@ -307,15 +388,35 @@ def parse_flyout_counters(text):
     }
 
 
-def get_flyout_counters(driver, search_tab=None, flyout_tab=None, stop_file=None):
-    """Đọc cả bộ đếm PC (X/90) và Mobile (Y/60) từ https://www.bing.com/rewardsapp/flyout."""
+def _scan_flyout_with_retry(driver, stop_file=None, attempts=3):
+    scan = scan_flyout_daily_set_cards(driver)
+    for _ in range(max(0, attempts - 1)):
+        if scan and scan.get("totalCards", 0) > 0:
+            break
+        if scan is None:
+            break
+        interruptible_sleep(1.0, stop_file)
+        scan = scan_flyout_daily_set_cards(driver)
+    return scan
+
+
+def get_flyout_counters(driver, search_tab=None, flyout_tab=None, stop_file=None, include_daily=False):
+    """Đọc bộ đếm PC (X/90), Mobile (Y/60) và tuỳ chọn Daily Set từ https://www.bing.com/rewardsapp/flyout."""
     try:
         if flyout_tab is not None:
             driver.switch_to.window(flyout_tab)
         driver.get("https://www.bing.com/rewardsapp/flyout")
         interruptible_sleep(2.5, stop_file)
         text = driver.execute_script("return document.body ? document.body.innerText : ''")
-        return parse_flyout_counters(text)
+        counters = parse_flyout_counters(text)
+        if include_daily:
+            scan = _scan_flyout_with_retry(driver, stop_file=stop_file)
+            if scan and scan.get("totalCards", 0) > 0:
+                base = dict(counters) if counters else {"isRewardsUser": True, "source": "flyout"}
+                base["daily_completed"] = scan.get("completedCards", 0)
+                base["daily_total"] = scan["totalCards"]
+                return base
+        return counters
     except (NoSuchWindowException, InvalidSessionIdException, StopRequested):
         raise
     except Exception:
@@ -343,55 +444,75 @@ def get_pc_flyout_points(driver, search_tab, flyout_tab, stop_file=None):
     return None
 
 
-def get_rewards_quota(driver, rewards_tab=None, return_tab=None, stop_file=None, try_flyout=True):
-    """Đọc hạn mức PC (X/90) và Mobile (Y/60): ưu tiên flyout, fallback rewards.bing.com."""
-    if try_flyout:
-        flyout_counters = get_flyout_counters(driver, search_tab=return_tab, flyout_tab=rewards_tab, stop_file=stop_file)
-        if flyout_counters:
-            return flyout_counters
+def _merge_dashboard_results(primary, secondary):
+    if not primary:
+        return secondary
+    if not secondary:
+        return primary
+    merged = dict(primary)
+    if not merged.get("daily_items") and secondary.get("daily_items"):
+        for k in ("daily_items", "daily_completed", "daily_total", "daily_earned", "daily_max"):
+            merged[k] = secondary.get(k)
+    for k in ("pc_points", "pc_limit", "mobile_points", "mobile_limit", "balance"):
+        if merged.get(k) is None and secondary.get(k) is not None:
+            merged[k] = secondary.get(k)
+    return merged
 
+
+def fetch_dashboard_quota(driver, rewards_tab=None, return_tab=None, stop_file=None, allow_dom_fallback=True):
+    """Đọc dữ liệu PC, Mobile và Daily Set từ https://rewards.bing.com/earn và trang chủ Rewards."""
+    fetch_script = """
+        return (async () => {
+            try {
+                const res = await fetch('/api/getuserinfo?type=1&_t=' + Date.now(), {
+                    credentials: 'include',
+                    cache: 'no-store',
+                    headers: {
+                        Accept: 'application/json, text/plain, */*',
+                        'X-Requested-With': 'XMLHttpRequest'
+                    }
+                });
+                if (res.ok) return await res.json();
+            } catch (e) {}
+            if (window.dashboard && typeof window.dashboard === 'object') {
+                return window.dashboard;
+            }
+            return null;
+        })();
+    """
     try:
         if rewards_tab is not None:
             driver.switch_to.window(rewards_tab)
-        driver.get("https://rewards.bing.com/earn")
-        interruptible_sleep(2.5, stop_file)
+        parsed = None
+        dom_earn = None
 
-        api_data = driver.execute_script("""
-            return (async () => {
-                try {
-                    const res = await fetch('/api/getuserinfo?type=1&_t=' + Date.now(), {
-                        credentials: 'include',
-                        cache: 'no-store',
-                        headers: { Accept: 'application/json, text/plain, */*' }
+        for idx, url in enumerate(("https://rewards.bing.com/earn", "https://rewards.bing.com/")):
+            driver.get(url)
+            interruptible_sleep(2.5, stop_file)
+            api_data = driver.execute_script(fetch_script)
+            parsed = _merge_dashboard_results(parsed, parse_dashboard_userinfo(api_data))
+            if parsed and parsed.get("daily_items"):
+                return parsed
+
+            if idx == 0 and allow_dom_fallback and not parsed:
+                clicked = driver.execute_script("""
+                    const candidates = Array.from(document.querySelectorAll('a, button, [role="button"], span, div'));
+                    const target = candidates.find((el) => {
+                        const txt = (el.innerText || '').trim();
+                        return /Points breakdown|Chi tiết điểm/i.test(txt) && txt.length < 40;
                     });
-                    if (res.ok) return await res.json();
-                } catch (e) {}
-                if (window.dashboard && typeof window.dashboard === 'object') {
-                    return window.dashboard;
-                }
-                return null;
-            })();
-        """)
-        parsed = parse_dashboard_userinfo(api_data)
-        if parsed:
-            return parsed
+                    if (target) {
+                        target.click();
+                        return true;
+                    }
+                    return false;
+                """)
+                if clicked:
+                    interruptible_sleep(1.2, stop_file)
+                body_text = driver.execute_script("return document.body ? document.body.innerText : ''")
+                dom_earn = parse_earn_breakdown_text(body_text)
 
-        clicked = driver.execute_script("""
-            const candidates = Array.from(document.querySelectorAll('a, button, [role="button"], span, div'));
-            const target = candidates.find((el) => {
-                const txt = (el.innerText || '').trim();
-                return /Points breakdown|Chi tiết điểm/i.test(txt) && txt.length < 40;
-            });
-            if (target) {
-                target.click();
-                return true;
-            }
-            return false;
-        """)
-        if clicked:
-            interruptible_sleep(1.2, stop_file)
-        body_text = driver.execute_script("return document.body ? document.body.innerText : ''")
-        return parse_earn_breakdown_text(body_text)
+        return _merge_dashboard_results(parsed, dom_earn)
     except (NoSuchWindowException, InvalidSessionIdException, StopRequested):
         raise
     except Exception:
@@ -400,6 +521,486 @@ def get_rewards_quota(driver, rewards_tab=None, return_tab=None, stop_file=None,
         if return_tab is not None:
             try:
                 driver.switch_to.window(return_tab)
+            except (NoSuchWindowException, InvalidSessionIdException):
+                raise
+            except Exception:
+                pass
+
+
+def get_rewards_quota(driver, rewards_tab=None, return_tab=None, stop_file=None, try_flyout=True, include_daily=False):
+    """Đọc hạn mức PC (X/90), Mobile (Y/60) và Daily Set."""
+    flyout_data = None
+    if try_flyout:
+        flyout_data = get_flyout_counters(
+            driver,
+            search_tab=return_tab,
+            flyout_tab=rewards_tab,
+            stop_file=stop_file,
+            include_daily=include_daily,
+        )
+        if flyout_data and (not include_daily or flyout_data.get("daily_total")):
+            return flyout_data
+
+    dashboard = fetch_dashboard_quota(driver, rewards_tab=rewards_tab, return_tab=return_tab, stop_file=stop_file)
+    return _merge_dashboard_results(flyout_data, dashboard)
+
+
+def scan_flyout_daily_set_cards(driver):
+    js_code = """
+    function scanPromoCard(card) {
+        const titleEl = card.querySelector('.promo-title');
+        let title = titleEl ? (titleEl.innerText || titleEl.getAttribute('title') || '').trim() : '';
+        const ptEl = card.querySelector('.point_cont');
+        const hasCorrectIcon = !!card.querySelector('svg.correctCircle, svg.rw-si.correctCircle');
+        const hasAddIcon = !!card.querySelector('svg.add, svg.rw-si.add');
+        const ptClass = ptEl && typeof ptEl.className === 'string' ? ptEl.className : '';
+        const isComplete = (ptEl && ptEl.classList.contains('complete')) || /\\bcomplete\\b/i.test(ptClass) || hasCorrectIcon;
+
+        let pts = null;
+        if (!isComplete && ptEl) {
+            const ptText = (ptEl.innerText || ptEl.textContent || '').trim();
+            const m = ptText.match(/^\\+?\\s*(\\d{1,3})(?:\\s*(?:points?|pts|điểm))?$/i);
+            if (m) {
+                const n = parseInt(m[1], 10);
+                if (n > 0 && n <= 100) pts = n;
+            }
+        }
+        if (!title) {
+            const rawText = (card.innerText || '').trim();
+            const lines = rawText.split(/\\r?\\n/).map((s) => s.trim()).filter((s) => s && !/^\\+?\\s*\\d{1,3}(?:\\s*(?:points?|pts|điểm))?$/i.test(s) && !/^[✓✔✅]$/.test(s));
+            title = lines[0] || '';
+        }
+        return { title, isComplete, hasAddIcon, pts };
+    }
+
+    function extractFallbackBadgePoints(card) {
+        const badgeRe = /^\\+\\s*(\\d{1,3})(?:\\s*(?:points?|pts|điểm))?$/i;
+        const ptEl = card.querySelector('.point_cont');
+        if (ptEl && !ptEl.classList.contains('complete') && !card.querySelector('svg.correctCircle')) {
+            const ptText = (ptEl.innerText || ptEl.textContent || '').trim();
+            const m = ptText.match(/^\\+?\\s*(\\d{1,3})/);
+            if (m) {
+                const n = parseInt(m[1], 10);
+                if (n > 0 && n <= 100) return n;
+            }
+        }
+        const addIcon = card.querySelector('svg.add, svg.rw-si.add');
+        if (addIcon && addIcon.parentElement) {
+            const m = (addIcon.parentElement.innerText || addIcon.parentElement.textContent || '').trim().match(/(\\d{1,3})/);
+            if (m) {
+                const n = parseInt(m[1], 10);
+                if (n > 0 && n <= 100) return n;
+            }
+        }
+        const rawText = (card.innerText || '').trim();
+        const lines = rawText.split(/\\r?\\n/).map((s) => s.trim()).filter(Boolean);
+        for (const line of lines) {
+            const m = line.match(badgeRe);
+            if (m) {
+                const n = parseInt(m[1], 10);
+                if (n > 0 && n <= 100) return n;
+            }
+        }
+        return null;
+    }
+
+    function hasStrictCheckmark(card) {
+        if (card.querySelector('.point_cont.complete, svg.correctCircle, svg.rw-si.correctCircle')) return true;
+        const rawText = (card.innerText || '').trim();
+        if (/[✓✔✅]/.test(rawText)) return true;
+        return false;
+    }
+
+    function scanDoc(doc) {
+        if (!doc || !doc.body) return { hasContent: false, totalCards: 0, completedCards: 0, pending: [] };
+        const textAll = (doc.body.innerText || '').trim();
+        const dsCards = Array.from(doc.querySelectorAll('.mfo_c_ds .promo_cont'));
+        if (dsCards.length > 0) {
+            const pending = [];
+            let completedCards = 0;
+            const seenTitles = new Set();
+            for (const card of dsCards) {
+                const info = scanPromoCard(card);
+                if (!info.title || seenTitles.has(info.title)) continue;
+                seenTitles.add(info.title);
+                if (info.isComplete) {
+                    completedCards += 1;
+                } else if (info.pts !== null) {
+                    pending.push({ title: info.title, points: info.pts });
+                } else if (info.hasAddIcon) {
+                    pending.push({ title: info.title, points: 10 });
+                }
+                if (completedCards + pending.length >= 3) break;
+            }
+            return {
+                hasContent: textAll.length > 0,
+                totalCards: completedCards + pending.length,
+                completedCards,
+                pending,
+            };
+        }
+
+        const dsWrap = doc.querySelector('.mfo_c_ds');
+        const dsText = dsWrap ? (dsWrap.innerText || '').trim() : '';
+        if (dsCards.length === 0 && dsWrap && /(awesome|come back tomorrow|all set for today|completed.*daily set|quay lại vào ngày mai|hoàn thành)/i.test(dsText)) {
+            return {
+                hasContent: textAll.length > 0,
+                totalCards: 3,
+                completedCards: 3,
+                pending: [],
+                allCompleted: true,
+            };
+        }
+
+        const allEls = Array.from(doc.querySelectorAll('*'));
+        let dailyTop = -Infinity;
+        let moreTop = Infinity;
+        for (const el of allEls) {
+            const t = (el.innerText || '').trim();
+            if (el.children.length > 3 || !t) continue;
+            const rect = el.getBoundingClientRect();
+            if (rect.height <= 0) continue;
+            if (/^(DAILY SET|BỘ HOẠT ĐỘNG HÀNG NGÀY)$/i.test(t) && rect.bottom > dailyTop) {
+                dailyTop = rect.bottom - 2;
+            }
+            if (/^(MORE ACTIVITIES|MORE WAYS TO EARN|HOẠT ĐỘNG KHÁC)$/i.test(t) && rect.top > 40 && rect.top < moreTop) {
+                moreTop = rect.top;
+            }
+        }
+        if (dailyTop >= moreTop) dailyTop = -Infinity;
+
+        const candidates = Array.from(doc.querySelectorAll('.promo_cont, .offer_card, [data-bi-id], [data-url], a[href], [role="link"], [role="button"], [onclick]'));
+        const seenTitles = new Set();
+        const pending = [];
+        let completedCards = 0;
+
+        for (const card of candidates) {
+            const rect = card.getBoundingClientRect();
+            if (rect.width < 120 || rect.height < 36 || rect.top < dailyTop || rect.top >= moreTop) continue;
+            const rawText = (card.innerText || '').trim();
+            if (!rawText) continue;
+            if (/^(EARNINGS|SIGN IN|POINTS BREAKDOWN|DASHBOARD|REDEEM|VIEW ALL|SHOW MORE|DAILY SET)$/i.test(rawText)) continue;
+            if (/EARNINGS|SIGN IN|REWARDS/i.test(rawText) && /\\d+\\s*\\/\\s*\\d+/.test(rawText)) continue;
+
+            const badgeRe = /^\\+?\\s*\\d{1,3}(?:\\s*(?:points?|pts|điểm))?$/i;
+            const lines = rawText.split(/\\r?\\n/).map((s) => s.trim()).filter(Boolean);
+            const titleLines = lines.filter((s) => !badgeRe.test(s) && !/^[✓✔✅]$/.test(s));
+            if (!titleLines.length) continue;
+            const title = titleLines[0];
+            if (seenTitles.has(title)) continue;
+
+            const pts = extractFallbackBadgePoints(card);
+            const doneMark = pts === null && hasStrictCheckmark(card);
+            if (pts === null && !doneMark) continue;
+
+            seenTitles.add(title);
+            if (pts !== null) {
+                pending.push({ title, points: pts });
+            } else {
+                completedCards += 1;
+            }
+            if (completedCards + pending.length >= 3) break;
+        }
+        return {
+            hasContent: textAll.length > 0,
+            totalCards: completedCards + pending.length,
+            completedCards,
+            pending,
+        };
+    }
+
+    const mainRes = scanDoc(document);
+    if (mainRes.pending.length > 0 || mainRes.completedCards > 0) return mainRes;
+
+    const frames = Array.from(document.querySelectorAll('iframe'));
+    for (const frame of frames) {
+        try {
+            const fRes = scanDoc(frame.contentDocument);
+            if (fRes.pending.length > 0 || fRes.completedCards > 0) return fRes;
+        } catch (e) {}
+    }
+    return mainRes;
+    """
+    try:
+        res = driver.execute_script(js_code)
+        if isinstance(res, dict) and isinstance(res.get("pending"), list):
+            return res
+    except Exception:
+        pass
+    return None
+
+
+def click_flyout_card_by_title(driver, title):
+    js_code = """
+    const targetTitle = arguments[0];
+    function tryClick(doc) {
+        if (!doc) return false;
+        const dsCards = Array.from(doc.querySelectorAll('.mfo_c_ds .promo_cont'));
+        for (const card of dsCards) {
+            const tEl = card.querySelector('.promo-title');
+            const tText = tEl ? (tEl.innerText || tEl.getAttribute('title') || '').trim() : '';
+            if (tText === targetTitle) {
+                const target = card.querySelector('a[href]') || card;
+                target.scrollIntoView({ block: 'center' });
+                target.click();
+                return true;
+            }
+        }
+        const badgeRe = /^\\+?\\s*\\d{1,3}(?:\\s*(?:points?|pts|điểm))?$/i;
+        const candidates = Array.from(doc.querySelectorAll('.promo_cont, .offer_card, a[href], [role="link"], [role="button"], [data-bi-id], [data-url], [onclick]'));
+        for (const card of candidates) {
+            const rect = card.getBoundingClientRect();
+            if (rect.width < 120 || rect.height < 36) continue;
+            const rawText = (card.innerText || '').trim();
+            const lines = rawText.split(/\\r?\\n/).map((s) => s.trim()).filter((s) => s && !badgeRe.test(s) && !/^[✓✔✅]$/.test(s));
+            if (!lines.length || (lines[0] !== targetTitle && !lines.includes(targetTitle))) continue;
+            const target = card.querySelector('a[href]') || card;
+            target.scrollIntoView({ block: 'center' });
+            target.click();
+            return true;
+        }
+        return false;
+    }
+    if (tryClick(document)) return true;
+    for (const frame of Array.from(document.querySelectorAll('iframe'))) {
+        try {
+            if (tryClick(frame.contentDocument)) return true;
+        } catch (e) {}
+    }
+    return false;
+    """
+    try:
+        return bool(driver.execute_script(js_code, title))
+    except Exception:
+        return False
+
+
+def handle_daily_set_opened_tab(driver, stop_file=None):
+    interruptible_sleep(3.0, stop_file)
+    try:
+        poll_clicked = driver.execute_script("""
+            const opt = document.getElementById('btoption0') || document.querySelector('.bt_poll .b_cards, [id^="btoption"]');
+            if (opt) {
+                opt.click();
+                return true;
+            }
+            return false;
+        """)
+        if poll_clicked:
+            interruptible_sleep(2.0, stop_file)
+            return "poll"
+        has_quiz = driver.execute_script("return !!document.getElementById('rqStartQuiz');")
+        if has_quiz:
+            return "quiz"
+    except Exception:
+        pass
+    return "link"
+
+
+def complete_flyout_daily_set(driver, search_tab=None, flyout_tab=None, stop_file=None):
+    """Kiểm tra Daily Set trên flyout (fallback Rewards API), mở từng thẻ chưa xong và xác nhận tick xanh."""
+    opened_tabs = []
+    try:
+        if flyout_tab is not None:
+            driver.switch_to.window(flyout_tab)
+        driver.get("https://www.bing.com/rewardsapp/flyout")
+        interruptible_sleep(2.5, stop_file)
+
+        scan = _scan_flyout_with_retry(driver, stop_file=stop_file)
+        if scan and scan.get("hasContent") and scan.get("totalCards", 0) > 0:
+            pending = scan["pending"]
+            completed_count = scan.get("completedCards", scan.get("totalCards", 0))
+            if not pending:
+                print(f"✅ [Daily Set] Đã hoàn thành sẵn ({completed_count}/{completed_count} thẻ đã tick xanh)!")
+                return {
+                    "completed": 0,
+                    "attempted": 0,
+                    "remaining": 0,
+                    "done_count": completed_count,
+                    "total": completed_count,
+                    "earned": 0,
+                    "already_done": True,
+                    "details": [],
+                }
+
+            print(f"\n🎁 [Daily Set] Hiện đã xong {completed_count}/{scan['totalCards']}, còn {len(pending)} thẻ chưa tick xanh trên flyout...")
+            completed = 0
+            earned = 0
+            details = []
+
+            for idx, card in enumerate(pending, start=1):
+                check_stop_requested(stop_file)
+                title = card.get("title", f"Daily Set #{idx}")
+                pts = int(card.get("points", 0) or 0)
+                before_handles = list(driver.window_handles)
+
+                clicked = click_flyout_card_by_title(driver, title)
+                if not clicked:
+                    print(f"   ⚠️ [Daily Set {idx}/{len(pending)}] Không bấm được thẻ: '{title}'")
+                    details.append({"title": title, "points": pts, "done": False, "kind": "unclickable"})
+                    continue
+
+                interruptible_sleep(1.5, stop_file)
+                new_handles = [h for h in driver.window_handles if h not in before_handles]
+                opened_tabs.extend(new_handles)
+                kind = "link"
+
+                if new_handles:
+                    driver.switch_to.window(new_handles[-1])
+                    kind = handle_daily_set_opened_tab(driver, stop_file=stop_file)
+                    for h in reversed(new_handles):
+                        try:
+                            driver.switch_to.window(h)
+                            driver.close()
+                        except Exception:
+                            pass
+                    opened_tabs = [h for h in opened_tabs if h not in new_handles]
+                else:
+                    kind = handle_daily_set_opened_tab(driver, stop_file=stop_file)
+
+                if flyout_tab is not None:
+                    driver.switch_to.window(flyout_tab)
+                elif before_handles:
+                    driver.switch_to.window(before_handles[0])
+
+                driver.get("https://www.bing.com/rewardsapp/flyout")
+                interruptible_sleep(2.5, stop_file)
+                after_scan = _scan_flyout_with_retry(driver, stop_file=stop_file)
+                still_pending = {c["title"] for c in (after_scan or {}).get("pending", [])}
+
+                if after_scan and (after_scan.get("allCompleted") or (after_scan.get("totalCards", 0) > 0 and title not in still_pending)):
+                    completed += 1
+                    earned += pts
+                    details.append({"title": title, "points": pts, "done": True, "kind": kind})
+                    print(f"   ✅ [Daily Set {idx}/{len(pending)}] '{title}' (+{pts}) -> Đã tick xanh!")
+                else:
+                    details.append({"title": title, "points": pts, "done": False, "kind": kind})
+                    note = " (Quiz cần tương tác thêm)" if kind == "quiz" else ""
+                    print(f"   ⚠️ [Daily Set {idx}/{len(pending)}] '{title}' (+{pts}) -> Chưa tick xanh{note}.")
+
+            if after_scan and after_scan.get("totalCards", 0) > 0:
+                remaining = len(after_scan.get("pending", []))
+            else:
+                remaining = max(0, len(pending) - completed)
+            total_cards = max(len(pending), scan.get("totalCards", len(pending)))
+            return {
+                "completed": completed,
+                "attempted": len(pending),
+                "remaining": remaining,
+                "done_count": max(0, total_cards - remaining),
+                "total": total_cards,
+                "earned": earned,
+                "already_done": False,
+                "details": details,
+            }
+
+        dashboard = fetch_dashboard_quota(driver, rewards_tab=flyout_tab, return_tab=None, stop_file=stop_file, allow_dom_fallback=False)
+        daily_items = (dashboard or {}).get("daily_items") or []
+
+        if daily_items:
+            pending = [item for item in daily_items if not item.get("complete")]
+            done_before = len(daily_items) - len(pending)
+            earned_before = sum(int(item.get("points", 0) or 0) for item in daily_items if item.get("complete"))
+            if not pending:
+                print(f"✅ [Daily Set] Đã hoàn thành sẵn ({done_before}/{len(daily_items)}, +{earned_before}đ)!")
+                return {
+                    "completed": 0,
+                    "attempted": 0,
+                    "remaining": 0,
+                    "done_count": done_before,
+                    "total": len(daily_items),
+                    "earned": 0,
+                    "already_done": True,
+                    "details": [],
+                }
+
+            print(f"\n🎁 [Daily Set] Hiện mới xong {done_before}/{len(daily_items)}, còn {len(pending)} thẻ chưa tick xanh...")
+            completed = 0
+            earned = 0
+            details = []
+            refreshed_items = []
+
+            for idx, card in enumerate(pending, start=1):
+                check_stop_requested(stop_file)
+                title = card.get("title", f"Daily Set #{idx}")
+                pts = int(card.get("points", 0) or 0)
+                url = card.get("url", "")
+                before_handles = list(driver.window_handles)
+
+                clicked = click_flyout_card_by_title(driver, title)
+                if not clicked and url:
+                    driver.switch_to.new_window("tab")
+                    driver.get(url)
+                    clicked = True
+
+                if not clicked:
+                    print(f"   ⚠️ [Daily Set {idx}/{len(pending)}] Không mở được thẻ: '{title}'")
+                    details.append({"title": title, "points": pts, "done": False, "kind": "unclickable"})
+                    continue
+
+                interruptible_sleep(1.5, stop_file)
+                new_handles = [h for h in driver.window_handles if h not in before_handles]
+                opened_tabs.extend(new_handles)
+                kind = "link"
+
+                if new_handles:
+                    driver.switch_to.window(new_handles[-1])
+                    kind = handle_daily_set_opened_tab(driver, stop_file=stop_file)
+                    for h in reversed(new_handles):
+                        try:
+                            driver.switch_to.window(h)
+                            driver.close()
+                        except Exception:
+                            pass
+                    opened_tabs = [h for h in opened_tabs if h not in new_handles]
+                else:
+                    kind = handle_daily_set_opened_tab(driver, stop_file=stop_file)
+
+                refreshed = fetch_dashboard_quota(driver, rewards_tab=flyout_tab, return_tab=None, stop_file=stop_file, allow_dom_fallback=False)
+                refreshed_items = (refreshed or {}).get("daily_items") or []
+                matched = next((it for it in refreshed_items if it.get("title") == title), None)
+                is_done = bool(matched and matched.get("complete"))
+
+                if is_done:
+                    completed += 1
+                    earned += pts
+                    details.append({"title": title, "points": pts, "done": True, "kind": kind})
+                    print(f"   ✅ [Daily Set {idx}/{len(pending)}] '{title}' (+{pts}) -> Đã tick xanh!")
+                else:
+                    details.append({"title": title, "points": pts, "done": False, "kind": kind})
+                    note = " (Quiz cần tương tác thêm)" if kind == "quiz" else ""
+                    print(f"   ⚠️ [Daily Set {idx}/{len(pending)}] '{title}' (+{pts}) -> Chưa tick xanh{note}.")
+
+            final_items = refreshed_items if refreshed_items else daily_items
+            done_after = sum(1 for it in final_items if it.get("complete"))
+            remaining = len(final_items) - done_after
+            return {
+                "completed": completed,
+                "attempted": len(pending),
+                "remaining": remaining,
+                "done_count": done_after,
+                "total": len(final_items),
+                "earned": earned,
+                "already_done": False,
+                "details": details,
+            }
+
+        print("⚠️ [Daily Set] Không đọc được danh sách thẻ Daily Set trên flyout (không thấy điểm hoặc tick xanh).")
+        return None
+    except (NoSuchWindowException, InvalidSessionIdException, StopRequested):
+        raise
+    except Exception:
+        return None
+    finally:
+        for h in reversed(opened_tabs):
+            try:
+                driver.switch_to.window(h)
+                driver.close()
+            except Exception:
+                pass
+        if search_tab is not None:
+            try:
+                driver.switch_to.window(search_tab)
             except (NoSuchWindowException, InvalidSessionIdException):
                 raise
             except Exception:
@@ -491,6 +1092,69 @@ def search_query(driver, query):
 
 DEFAULT_PROFILES_DIR = os.path.normpath(os.path.expanduser("~/.edge_rewards_profiles"))
 DEFAULT_CHROME_PROFILES_DIR = os.path.normpath(os.path.expanduser("~/.chrome_rewards_profiles"))
+DEFAULT_REPORTS_DIR = os.path.normpath(os.path.expanduser("~/.ms_rewards_reports"))
+DAILY_CACHE_FILENAME = "rewards_daily_cache.json"
+
+
+def _today_cache_key():
+    return datetime.now().strftime("%Y-%m-%d")
+
+
+def load_daily_profile_cache(profile_path):
+    if not profile_path:
+        return None
+    cache_path = os.path.join(profile_path, DAILY_CACHE_FILENAME)
+    if not os.path.isfile(cache_path):
+        return None
+    try:
+        with open(cache_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict) or data.get("date") != _today_cache_key():
+            return None
+        return data
+    except Exception:
+        return None
+
+
+def update_daily_profile_cache(profile_path, known_quota=None, daily_set=None, extra=None):
+    if not profile_path:
+        return None
+    os.makedirs(profile_path, exist_ok=True)
+    existing = load_daily_profile_cache(profile_path) or {}
+    merged = {**existing}
+
+    if isinstance(known_quota, dict):
+        for key in (
+            "pc_points", "pc_limit",
+            "mobile_points", "mobile_limit",
+            "daily_completed", "daily_total", "daily_earned", "daily_max",
+            "balance",
+        ):
+            if known_quota.get(key) is not None:
+                merged[key] = known_quota[key]
+
+    if isinstance(daily_set, dict):
+        if daily_set.get("total"):
+            merged["daily_total"] = daily_set["total"]
+        if daily_set.get("done_count") is not None:
+            merged["daily_completed"] = daily_set["done_count"]
+        elif daily_set.get("already_done") and merged.get("daily_total"):
+            merged["daily_completed"] = merged["daily_total"]
+
+    if isinstance(extra, dict):
+        for k, v in extra.items():
+            if v is not None:
+                merged[k] = v
+
+    merged["date"] = _today_cache_key()
+    merged["updated_at"] = datetime.now().strftime("%H:%M:%S")
+    cache_path = os.path.join(profile_path, DAILY_CACHE_FILENAME)
+    try:
+        with open(cache_path, "w", encoding="utf-8") as fh:
+            json.dump(merged, fh, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+    return merged
 
 
 def get_default_profiles_dir(browser="edge"):
@@ -526,11 +1190,11 @@ def discover_saved_profiles(base_dir):
 
 
 def resolve_modes(args, parser):
-    if args.mobile and args.mode == "pc":
-        parser.error("Không thể dùng --mobile cùng lúc với --mode pc.")
+    if args.mobile and args.mode in {"pc", "daily"}:
+        parser.error(f"Không thể dùng --mobile cùng lúc với --mode {args.mode}.")
     if args.mobile or args.mode == "mobile":
         return [True]
-    if args.mode == "pc":
+    if args.mode in {"pc", "daily"}:
         return [False]
     return [False, True]
 
@@ -580,23 +1244,210 @@ def resolve_profile_targets(args, parser):
     return targets
 
 
+def aggregate_profile_reports(results):
+    grouped = {}
+    order = []
+    for res in results:
+        name = res.get("profile") or "default"
+        if name not in grouped:
+            order.append(name)
+            grouped[name] = {
+                "profile": name,
+                "pc": None,
+                "mobile": None,
+                "daily_set": None,
+                "quota": None,
+                "balance": None,
+                "ok": True,
+            }
+        row = grouped[name]
+        if res.get("exit_code", 1) != 0:
+            row["ok"] = False
+        if res.get("known_quota"):
+            row["quota"] = res["known_quota"]
+            if res["known_quota"].get("balance") is not None:
+                row["balance"] = res["known_quota"]["balance"]
+        if res.get("daily_set"):
+            row["daily_set"] = res["daily_set"]
+
+        mode = res.get("mode", "")
+        if mode.startswith("PC"):
+            row["pc"] = res
+        elif mode.startswith("Mobile"):
+            row["mobile"] = res
+        elif mode == "Daily":
+            row["daily_set"] = res.get("daily_set") or row["daily_set"]
+        elif mode == "Quota" and res.get("points") is not None:
+            row["balance"] = res["points"]
+
+        if res.get("points") is not None and not res.get("limit") and mode != "PC":
+            row["balance"] = res["points"]
+
+    return [grouped[name] for name in order]
+
+
+def _format_phase_cell(res, quota, kind):
+    if res is None:
+        if quota and quota.get(f"{kind}_limit") and quota.get(f"{kind}_points") is not None:
+            return f"{quota[f'{kind}_points']}/{quota[f'{kind}_limit']}"
+        return "—"
+
+    mode = res.get("mode", "")
+    pts = res.get("points")
+    lim = res.get("limit")
+    if quota and quota.get(f"{kind}_limit") and quota.get(f"{kind}_points") is not None:
+        pts_str = f"{quota[f'{kind}_points']}/{quota[f'{kind}_limit']}"
+    elif pts is not None and lim:
+        pts_str = f"{pts}/{lim}"
+    elif pts is not None:
+        pts_str = f"{pts}"
+    else:
+        pts_str = "?"
+
+    if res.get("exit_code", 1) != 0:
+        return f"Lỗi ({pts_str})"
+    if "Skip" in mode or res.get("skipped"):
+        return f"{pts_str} (Đã đủ sẵn)"
+    return f"{pts_str} (+{res.get('success_count', 0)} lượt)"
+
+
+def _format_quota_daily_text(quota):
+    if not quota or not quota.get("daily_total"):
+        return None
+    base = f"{quota.get('daily_completed', 0)}/{quota['daily_total']}"
+    if quota.get("daily_earned") is not None and quota.get("daily_max"):
+        return f"{base} ({quota['daily_earned']}/{quota['daily_max']}đ)"
+    return base
+
+
+def _format_daily_cell(daily_set, quota=None):
+    if daily_set:
+        if daily_set.get("already_done"):
+            if daily_set.get("total"):
+                return f"Đã xong sẵn ({daily_set.get('done_count', daily_set['total'])}/{daily_set['total']})"
+            return "Đã xong sẵn"
+        comp = daily_set.get("completed", 0)
+        att = daily_set.get("attempted", 0)
+        earned = daily_set.get("earned", 0)
+        rem = daily_set.get("remaining", 0)
+        suffix = f", còn {rem} chưa xong" if rem else ""
+        return f"{comp}/{att} (+{earned}đ{suffix})"
+    daily_text = _format_quota_daily_text(quota)
+    if daily_text:
+        return daily_text
+    return "—"
+
+
+def format_profile_report(report_rows):
+    lines = [
+        "",
+        "=" * 60,
+        "📋 BÁO CÁO TỔNG HỢP THEO TỪNG PROFILE",
+        "=" * 60,
+    ]
+    for row in report_rows:
+        icon = "✅" if row["ok"] else "❌"
+        quota = row.get("quota")
+        pc_str = _format_phase_cell(row["pc"], quota, "pc")
+        mob_str = _format_phase_cell(row["mobile"], quota, "mobile")
+        daily_str = _format_daily_cell(row["daily_set"], quota)
+        bal_str = f"{row['balance']:,} pts" if row.get("balance") is not None else "—"
+        lines.append(f"{icon} Profile [{row['profile']}]:")
+        lines.append(f"   • PC:        {pc_str}")
+        lines.append(f"   • Mobile:    {mob_str}")
+        if row["daily_set"] is not None or (quota and quota.get("daily_total")):
+            lines.append(f"   • Daily Set: {daily_str}")
+        if row.get("balance") is not None:
+            lines.append(f"   • Tổng điểm: {bal_str}")
+    lines.append("=" * 60)
+    return "\n".join(lines)
+
+
+def save_html_report(report_rows, output_dir=None):
+    target_dir = output_dir or DEFAULT_REPORTS_DIR
+    os.makedirs(target_dir, exist_ok=True)
+    now = datetime.now()
+    timestamp_display = now.strftime("%d/%m/%Y %H:%M:%S")
+    file_stamp = now.strftime("%Y%m%d_%H%M%S")
+
+    rows_html = []
+    for row in report_rows:
+        quota = row.get("quota")
+        pc_str = html.escape(_format_phase_cell(row["pc"], quota, "pc"))
+        mob_str = html.escape(_format_phase_cell(row["mobile"], quota, "mobile"))
+        daily_str = html.escape(_format_daily_cell(row["daily_set"], quota))
+        bal_str = html.escape(f"{row['balance']:,} pts" if row.get("balance") is not None else "—")
+        status_badge = '<span class="ok">Hoàn tất</span>' if row["ok"] else '<span class="err">Có lỗi</span>'
+        rows_html.append(
+            f"<tr><td><strong>{html.escape(str(row['profile']))}</strong></td>"
+            f"<td>{pc_str}</td><td>{mob_str}</td><td>{daily_str}</td>"
+            f"<td>{bal_str}</td><td>{status_badge}</td></tr>"
+        )
+
+    content = f"""<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<title>MS Rewards Report - {html.escape(timestamp_display)}</title>
+<style>
+  body {{ font-family: Segoe UI, system-ui, sans-serif; background: #f4f6f9; color: #1f2937; margin: 32px; }}
+  .card {{ max-width: 960px; margin: 0 auto; background: #fff; border-radius: 12px; padding: 24px; box-shadow: 0 2px 12px rgba(0,0,0,.08); }}
+  h1 {{ margin: 0 0 6px; font-size: 22px; }}
+  .meta {{ color: #6b7280; margin-bottom: 20px; font-size: 14px; }}
+  table {{ width: 100%; border-collapse: collapse; }}
+  th, td {{ text-align: left; padding: 12px 10px; border-bottom: 1px solid #e5e7eb; font-size: 14px; }}
+  th {{ background: #f9fafb; font-weight: 600; }}
+  .ok {{ background: #dcfce7; color: #166534; padding: 3px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; }}
+  .err {{ background: #fee2e2; color: #991b1b; padding: 3px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; }}
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>Báo cáo Microsoft Rewards theo Profile</h1>
+    <div class="meta">Thời gian chạy: {html.escape(timestamp_display)} | Số profile: {len(report_rows)}</div>
+    <table>
+      <thead>
+        <tr><th>Profile</th><th>PC Search</th><th>Mobile Search</th><th>Daily Set</th><th>Tổng điểm</th><th>Trạng thái</th></tr>
+      </thead>
+      <tbody>
+        {"".join(rows_html)}
+      </tbody>
+    </table>
+  </div>
+</body>
+</html>
+"""
+    last_path = os.path.join(target_dir, "last_report.html")
+    history_path = os.path.join(target_dir, f"report_{file_stamp}.html")
+    for path in (last_path, history_path):
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(content)
+    return last_path
+
+
 def format_quota_summary(profile_name, quota):
     pc_str = f"{quota['pc_points']}/{quota['pc_limit']}" if quota.get("pc_limit") else "?/?"
     mob_str = f"{quota['mobile_points']}/{quota['mobile_limit']}" if quota.get("mobile_limit") else "?/?"
+    daily_text = _format_quota_daily_text(quota)
+    ds_str = f" | Daily Set: {daily_text}" if daily_text else ""
     bal_str = f" | Tổng: {quota['balance']:,} pts" if quota.get("balance") is not None else ""
-    return f"📊 [{profile_name}] Hạn mức hôm nay: PC {pc_str} | Mobile {mob_str}{bal_str}"
+    return f"📊 [{profile_name}] Hạn mức hôm nay: PC {pc_str} | Mobile {mob_str}{ds_str}{bal_str}"
 
 
 def run_single_phase(args, is_mobile, profile_name, profile_path, profile_directory):
+    is_daily_only = (getattr(args, "mode", None) == "daily")
     mode_str = "Mobile (Android Edge / Pixel 8)" if is_mobile else "PC Desktop"
     mode_short = "Mobile" if is_mobile else "PC"
+    if is_daily_only:
+        mode_str = "Daily Set (Flyout)"
+        mode_short = "Daily"
     if getattr(args, "check_quota", False):
         mode_str = "Kiểm tra hạn mức (Rewards Dashboard)"
         mode_short = "Quota"
     print("\n" + "=" * 60)
     print(f"🌟 MICROSOFT REWARDS AUTO SEARCH [{profile_name}] - {mode_short} 🌟")
     print("=" * 60)
-    if not getattr(args, "check_quota", False) and not getattr(args, "login_only", False):
+    if not getattr(args, "check_quota", False) and not getattr(args, "login_only", False) and not is_daily_only:
         print(f"⚙️ Chế độ: {mode_str} | {args.searches} lượt tìm kiếm | Giãn cách: {args.interval}s | Cần tăng +3 điểm")
 
     driver = None
@@ -604,6 +1455,7 @@ def run_single_phase(args, is_mobile, profile_name, profile_path, profile_direct
     current_points = None
     mobile_limit = None
     known_quota = None
+    daily_set_result = None
     try:
         check_stop_requested(args.stop_file)
         driver_kwargs = {
@@ -647,10 +1499,11 @@ def run_single_phase(args, is_mobile, profile_name, profile_path, profile_direct
                 "points": None,
                 "limit": None,
                 "known_quota": None,
+                "daily_set": None,
             }
 
         if getattr(args, "check_quota", False):
-            known_quota = get_rewards_quota(driver, stop_file=args.stop_file)
+            known_quota = get_rewards_quota(driver, stop_file=args.stop_file, include_daily=True)
             if not known_quota:
                 print(f"⚠️ [{profile_name}] Chưa đọc được hạn mức trực tiếp (có thể chưa đăng nhập Bing/Rewards).")
                 return {
@@ -661,6 +1514,7 @@ def run_single_phase(args, is_mobile, profile_name, profile_path, profile_direct
                     "points": None,
                     "limit": None,
                     "known_quota": None,
+                    "daily_set": None,
                 }
             print(format_quota_summary(profile_name, known_quota))
             return {
@@ -671,6 +1525,7 @@ def run_single_phase(args, is_mobile, profile_name, profile_path, profile_direct
                 "points": known_quota.get("balance"),
                 "limit": None,
                 "known_quota": known_quota,
+                "daily_set": None,
             }
 
         login_kwargs = {
@@ -691,6 +1546,34 @@ def run_single_phase(args, is_mobile, profile_name, profile_path, profile_direct
             driver.switch_to.new_window("tab")
             rewards_tab = driver.current_window_handle
             driver.switch_to.window(search_tab)
+
+            if is_daily_only:
+                daily_set_result = complete_flyout_daily_set(
+                    driver,
+                    search_tab=search_tab,
+                    flyout_tab=rewards_tab,
+                    stop_file=args.stop_file,
+                )
+                known_quota = get_rewards_quota(driver, rewards_tab, search_tab, stop_file=args.stop_file)
+                return {
+                    "exit_code": 0,
+                    "profile": profile_name,
+                    "mode": mode_short,
+                    "success_count": daily_set_result.get("completed", 0) if daily_set_result else 0,
+                    "points": current_points,
+                    "limit": None,
+                    "known_quota": known_quota,
+                    "daily_set": daily_set_result,
+                }
+
+            if not getattr(args, "no_daily_set", False):
+                daily_set_result = complete_flyout_daily_set(
+                    driver,
+                    search_tab=search_tab,
+                    flyout_tab=rewards_tab,
+                    stop_file=args.stop_file,
+                )
+
             known_quota = get_rewards_quota(driver, rewards_tab, search_tab, stop_file=args.stop_file)
             if known_quota:
                 print(format_quota_summary(profile_name, known_quota))
@@ -708,6 +1591,8 @@ def run_single_phase(args, is_mobile, profile_name, profile_path, profile_direct
                             "points": pc_points_start,
                             "limit": pc_limit,
                             "known_quota": known_quota,
+                            "daily_set": daily_set_result,
+                            "skipped": True,
                         }
 
         if is_mobile and mobile_limit and current_points >= mobile_limit:
@@ -720,6 +1605,8 @@ def run_single_phase(args, is_mobile, profile_name, profile_path, profile_direct
                 "points": current_points,
                 "limit": mobile_limit,
                 "known_quota": known_quota,
+                "daily_set": daily_set_result,
+                "skipped": True,
             }
         consecutive_no_increase = 0
 
@@ -843,6 +1730,11 @@ def run_single_phase(args, is_mobile, profile_name, profile_path, profile_direct
             print(f"   ⏱️ Đợi {args.interval}s trước khi tìm kiếm tiếp theo...")
             interruptible_sleep(args.interval, args.stop_file)
 
+        final_points = pc_current_points if (not is_mobile and pc_current_points is not None) else current_points
+        final_limit = pc_limit if (not is_mobile and pc_limit) else mobile_limit
+        if not is_mobile and known_quota and pc_current_points is not None:
+            known_quota = {**known_quota, "pc_points": pc_current_points, "pc_limit": pc_limit or known_quota.get("pc_limit")}
+
         print("\n" + "=" * 60)
         print(f"🏁 Hoàn thành phiên [{profile_name} - {mode_short}]! Số lần cộng điểm thành công: {success_count}")
         print(f"🏆 Tổng điểm hiện tại: {current_points}")
@@ -852,20 +1744,21 @@ def run_single_phase(args, is_mobile, profile_name, profile_path, profile_direct
             "profile": profile_name,
             "mode": mode_short,
             "success_count": success_count,
-            "points": current_points,
-            "limit": mobile_limit,
+            "points": final_points,
+            "limit": final_limit,
             "known_quota": known_quota,
+            "daily_set": daily_set_result,
         }
 
     except (KeyboardInterrupt, StopRequested):
         print("\n👋 Đã huỷ bởi người dùng.")
-        return {"exit_code": 130, "profile": profile_name, "mode": mode_short, "success_count": success_count, "points": current_points, "limit": mobile_limit, "known_quota": known_quota}
+        return {"exit_code": 130, "profile": profile_name, "mode": mode_short, "success_count": success_count, "points": current_points, "limit": mobile_limit, "known_quota": known_quota, "daily_set": daily_set_result}
     except (NoSuchWindowException, InvalidSessionIdException):
         print("\n🛑 Tab tìm kiếm, tab Rewards hoặc phiên Edge đã đóng. Chạy lại script và giữ cả hai tab mở.")
-        return {"exit_code": 1, "profile": profile_name, "mode": mode_short, "success_count": success_count, "points": current_points, "limit": mobile_limit, "known_quota": known_quota}
+        return {"exit_code": 1, "profile": profile_name, "mode": mode_short, "success_count": success_count, "points": current_points, "limit": mobile_limit, "known_quota": known_quota, "daily_set": daily_set_result}
     except Exception as e:
         print(f"\n❌ Có lỗi xảy ra: {e}")
-        return {"exit_code": 1, "profile": profile_name, "mode": mode_short, "success_count": success_count, "points": current_points, "limit": mobile_limit, "known_quota": known_quota}
+        return {"exit_code": 1, "profile": profile_name, "mode": mode_short, "success_count": success_count, "points": current_points, "limit": mobile_limit, "known_quota": known_quota, "daily_set": daily_set_result}
     finally:
         print("🚪 Đóng trình duyệt...")
         try:
@@ -888,7 +1781,9 @@ def main():
     parser.add_argument("--check-quota", action="store_true", help="Chỉ kiểm tra hạn mức PC/Mobile hôm nay rồi thoát")
     parser.add_argument("--browser", choices=["edge", "chrome"], default="chrome", help="Trình duyệt sử dụng: chrome (mặc định) hoặc edge")
     parser.add_argument("--stop-file", type=str, default=None, help="Đường dẫn file cờ báo dừng từ giao diện GUI")
-    parser.add_argument("--mode", choices=["both", "pc", "mobile"], default=None, help="Chế độ chạy: both (PC rồi Mobile, mặc định), pc, hoặc mobile")
+    parser.add_argument("--no-daily-set", action="store_true", help="Bỏ qua bước tự bấm Daily Set trên flyout")
+    parser.add_argument("--no-cache", action="store_true", help="Bỏ qua cache hạn mức trong ngày, luôn kiểm tra trực tiếp")
+    parser.add_argument("--mode", choices=["both", "pc", "mobile", "daily"], default=None, help="Chế độ chạy: both (PC rồi Mobile, mặc định), pc, mobile, hoặc daily")
     parser.add_argument("--mobile", action="store_true", help="Chỉ chạy giả lập thiết bị di động (tương đương --mode mobile)")
     args = parser.parse_args()
     if args.searches <= 0 or not 0 < args.interval < float("inf") or not 0 <= args.port <= 65535:
@@ -902,31 +1797,82 @@ def main():
 
     results = []
     known_quota_by_profile = {}
-    for target_idx, target in enumerate(targets):
-        for phase_idx, is_mobile in enumerate(phases):
-            if is_mobile:
-                cached = known_quota_by_profile.get(target["name"])
-                if cached and cached.get("mobile_limit") and cached.get("mobile_points") is not None:
-                    if cached["mobile_points"] >= cached["mobile_limit"]:
+    if not args.login_only and not args.check_quota and not args.no_cache:
+        for target in targets:
+            disk_cache = load_daily_profile_cache(target["profile_path"])
+            if disk_cache:
+                known_quota_by_profile[target["name"]] = disk_cache
+
+    ran_browser_phase = False
+    for target in targets:
+        for is_mobile in phases:
+            cached = known_quota_by_profile.get(target["name"])
+            if not args.login_only and not args.check_quota and not args.no_cache and cached:
+                if args.mode == "daily":
+                    if cached.get("daily_total") and (cached.get("daily_completed") or 0) >= cached["daily_total"]:
                         print(
-                            f"\n⏭️ [{target['name']}] Đã đạt 100% hạn ngạch Mobile "
-                            f"({cached['mobile_points']}/{cached['mobile_limit']}), bỏ qua pha Mobile!"
+                            f"\n⏭️ [{target['name']}] Cache hôm nay đã xong Daily Set "
+                            f"({cached['daily_completed']}/{cached['daily_total']}), bỏ qua!"
                         )
                         results.append({
                             "exit_code": 0,
                             "profile": target["name"],
-                            "mode": "Mobile (Skip)",
+                            "mode": "Daily (Skip)",
                             "success_count": 0,
-                            "points": cached["mobile_points"],
-                            "limit": cached["mobile_limit"],
+                            "points": cached.get("balance"),
+                            "limit": None,
                             "known_quota": cached,
+                            "daily_set": {"already_done": True, "done_count": cached["daily_completed"], "total": cached["daily_total"]},
+                            "skipped": True,
                         })
                         continue
-            if target_idx > 0 or phase_idx > 0:
+                elif not is_mobile:
+                    pc_done = bool(cached.get("pc_limit") and cached.get("pc_points") is not None and cached["pc_points"] >= cached["pc_limit"])
+                    daily_done = args.no_daily_set or bool(
+                        cached.get("daily_total") and (cached.get("daily_completed") or 0) >= cached["daily_total"]
+                    )
+                    if pc_done and daily_done:
+                        print(
+                            f"\n⏭️ [{target['name']}] Cache hôm nay đã đủ PC "
+                            f"({cached['pc_points']}/{cached['pc_limit']}) và Daily Set, bỏ qua pha PC!"
+                        )
+                        results.append({
+                            "exit_code": 0,
+                            "profile": target["name"],
+                            "mode": "PC (Skip)",
+                            "success_count": 0,
+                            "points": cached["pc_points"],
+                            "limit": cached["pc_limit"],
+                            "known_quota": cached,
+                            "daily_set": {"already_done": True, "done_count": cached.get("daily_completed"), "total": cached.get("daily_total")} if not args.no_daily_set else None,
+                            "skipped": True,
+                        })
+                        continue
+                else:
+                    if cached.get("mobile_limit") and cached.get("mobile_points") is not None:
+                        if cached["mobile_points"] >= cached["mobile_limit"]:
+                            print(
+                                f"\n⏭️ [{target['name']}] Đã đạt 100% hạn ngạch Mobile "
+                                f"({cached['mobile_points']}/{cached['mobile_limit']}), bỏ qua pha Mobile!"
+                            )
+                            results.append({
+                                "exit_code": 0,
+                                "profile": target["name"],
+                                "mode": "Mobile (Skip)",
+                                "success_count": 0,
+                                "points": cached["mobile_points"],
+                                "limit": cached["mobile_limit"],
+                                "known_quota": cached,
+                                "skipped": True,
+                            })
+                            continue
+
+            if ran_browser_phase:
                 try:
                     interruptible_sleep(2, args.stop_file)
                 except StopRequested:
                     return 130
+            ran_browser_phase = True
             res = run_single_phase(
                 args=args,
                 is_mobile=is_mobile,
@@ -934,21 +1880,36 @@ def main():
                 profile_path=target["profile_path"],
                 profile_directory=target["profile_directory"]
             )
-            if res.get("known_quota"):
+            if not args.login_only and target["profile_path"] and res.get("exit_code") == 0:
+                extra_patch = {}
+                if res.get("mode") == "PC" and res.get("limit") and res.get("points") is not None:
+                    extra_patch["pc_points"] = res["points"]
+                    extra_patch["pc_limit"] = res["limit"]
+                elif res.get("mode") == "Mobile" and res.get("limit") and res.get("points") is not None:
+                    extra_patch["mobile_points"] = res["points"]
+                    extra_patch["mobile_limit"] = res["limit"]
+                updated_cache = update_daily_profile_cache(
+                    target["profile_path"],
+                    known_quota=res.get("known_quota"),
+                    daily_set=res.get("daily_set"),
+                    extra=extra_patch,
+                )
+                if updated_cache:
+                    known_quota_by_profile[target["name"]] = updated_cache
+            elif res.get("known_quota"):
                 known_quota_by_profile[target["name"]] = res["known_quota"]
             results.append(res)
             if res["exit_code"] == 130:
                 return 130
 
-    if len(results) > 1:
-        print("\n" + "=" * 60)
-        print("📋 TỔNG KẾT TẤT CẢ PROFILE")
-        print("=" * 60)
-        for res in results:
-            status = "✅" if res["exit_code"] == 0 else "❌"
-            pts = f"{res['points']}/{res['limit']}" if res["limit"] else f"{res['points']}"
-            print(f"{status} [{res['profile']}] {res['mode']}: +{res['success_count']} lượt thành công | Điểm: {pts}")
-        print("=" * 60)
+    if results and not args.login_only:
+        report_rows = aggregate_profile_reports(results)
+        print(format_profile_report(report_rows))
+        try:
+            report_path = save_html_report(report_rows)
+            print(f"📄 Đã lưu báo cáo HTML: {report_path}")
+        except Exception as exc:
+            print(f"⚠️ Không lưu được báo cáo HTML: {exc}")
 
     return 0 if all(res["exit_code"] == 0 for res in results) else 1
 
