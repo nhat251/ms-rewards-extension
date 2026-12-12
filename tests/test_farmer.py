@@ -446,6 +446,167 @@ class GuiHelperTests(unittest.TestCase):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 gui.build_farmer_command(python_executable="python", script_path="ms_rewards_farmer.py", **kwargs)
 
+        quota_cmd = gui.build_farmer_command(
+            python_executable="python",
+            script_path="ms_rewards_farmer.py",
+            selected_profiles=["1", "2"],
+            headless=True,
+            check_quota=True,
+        )
+        self.assertEqual(
+            quota_cmd,
+            ["python", "-u", "ms_rewards_farmer.py", "--profiles", "1", "2", "--browser", "chrome", "--check-quota", "--headless"],
+        )
+        self.assertEqual(
+            gui.parse_quota_log_line("📊 [1] Hạn mức hôm nay: PC 90/90 | Mobile 60/60 | Tổng: 12,535 pts"),
+            ("1", "PC 90/90 | MB 60/60"),
+        )
+
+
+class QuotaTests(unittest.TestCase):
+    def test_parse_dashboard_userinfo_ignores_edge_bonus_and_validates(self):
+        payload = {
+            "dashboard": {
+                "userStatus": {
+                    "availablePoints": 12535,
+                    "counters": {
+                        "pcSearch": [
+                            {"title": "PC search", "pointProgress": 90, "pointProgressMax": 90},
+                            {"title": "Microsoft Edge bonus", "pointProgress": 0, "pointProgressMax": 12},
+                        ],
+                        "mobileSearch": [
+                            {"title": "Mobile search", "pointProgress": 45, "pointProgressMax": 60},
+                        ],
+                    },
+                },
+                "userInfo": {"isRewardsUser": True},
+            }
+        }
+        parsed = farmer.parse_dashboard_userinfo(payload)
+        self.assertEqual(parsed["pc_points"], 90)
+        self.assertEqual(parsed["pc_limit"], 90)
+        self.assertEqual(parsed["mobile_points"], 45)
+        self.assertEqual(parsed["mobile_limit"], 60)
+        self.assertEqual(parsed["balance"], 12535)
+
+        self.assertIsNone(farmer.parse_dashboard_userinfo({"userInfo": {"isRewardsUser": False}, "userStatus": {"counters": {"pcSearch": [{"pointProgress": 0, "pointProgressMax": 90}]}}}))
+        self.assertIsNone(farmer.parse_dashboard_userinfo({}))
+
+    def test_parse_earn_breakdown_text_english_and_vietnamese(self):
+        en = "Points breakdown\nToday's points\n150\nDesktop Bing search\n90/90\nMobile Bing search\n60/60\nOffers\n0"
+        parsed_en = farmer.parse_earn_breakdown_text(en)
+        self.assertEqual(parsed_en["pc_points"], 90)
+        self.assertEqual(parsed_en["pc_limit"], 90)
+        self.assertEqual(parsed_en["mobile_points"], 60)
+        self.assertEqual(parsed_en["mobile_limit"], 60)
+
+        vi = "Tìm kiếm trên PC 45/90\nTìm kiếm trên thiết bị di động 15/60"
+        parsed_vi = farmer.parse_earn_breakdown_text(vi)
+        self.assertEqual(parsed_vi["pc_points"], 45)
+        self.assertEqual(parsed_vi["mobile_points"], 15)
+        self.assertIsNone(farmer.parse_earn_breakdown_text("No counters here"))
+
+    def test_parse_flyout_counters_reads_both_pc_and_mobile(self):
+        parsed = farmer.parse_flyout_counters("EARNINGS\n90 / 90\n30 / 60")
+        self.assertEqual(parsed["pc_points"], 90)
+        self.assertEqual(parsed["pc_limit"], 90)
+        self.assertEqual(parsed["mobile_points"], 30)
+        self.assertEqual(parsed["mobile_limit"], 60)
+
+    def test_pc_already_at_quota_skips_pc_and_skips_mobile_when_both_full(self):
+        driver = Mock()
+        driver.current_window_handle = "tab-1"
+        quota = {"pc_points": 90, "pc_limit": 90, "mobile_points": 60, "mobile_limit": 60, "balance": 12535, "source": "rewards_api"}
+        with patch.object(farmer, "DEFAULT_CHROME_PROFILES_DIR", "/nonexistent_profiles_dir"), \
+                patch.object(farmer.sys, "argv", ["farmer", "--mode", "both"]), \
+                patch.object(farmer, "init_driver", return_value=driver) as init, \
+                patch.object(farmer, "wait_for_user_login", return_value=(12535, None)), \
+                patch.object(farmer, "get_rewards_quota", return_value=quota), \
+                patch.object(farmer, "search_query") as search, \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            result = farmer.main()
+        self.assertEqual(result, 0)
+        init.assert_called_once()
+        self.assertFalse(init.call_args.kwargs["mobile"])
+        search.assert_not_called()
+        driver.quit.assert_called_once()
+        self.assertIn("Bỏ qua pha PC", output.getvalue())
+        self.assertIn("bỏ qua pha Mobile", output.getvalue())
+
+    def test_pc_stops_immediately_upon_reaching_pc_limit(self):
+        driver = Mock()
+        driver.current_window_handle = "tab-1"
+        quotas = [
+            {"pc_points": 87, "pc_limit": 90, "mobile_points": 0, "mobile_limit": 60, "balance": 1000, "source": "rewards_api"},
+            {"pc_points": 90, "pc_limit": 90, "mobile_points": 0, "mobile_limit": 60, "balance": 1003, "source": "rewards_api"},
+        ]
+        clock = iter(range(1000))
+        with patch.object(farmer, "DEFAULT_CHROME_PROFILES_DIR", "/nonexistent_profiles_dir"), \
+                patch.object(farmer.sys, "argv", ["farmer", "--mode", "pc", "--searches", "40"]), \
+                patch.object(farmer, "init_driver", return_value=driver), \
+                patch.object(farmer, "wait_for_user_login", return_value=(1000, None)), \
+                patch.object(farmer, "get_rewards_quota", side_effect=quotas), \
+                patch.object(farmer, "get_rewards_info", return_value={"points": 1003, "isRewardsUser": True, "source": "id_rc"}), \
+                patch.object(farmer, "search_query") as search, \
+                patch.object(farmer.time, "sleep"), \
+                patch.object(farmer.time, "time", side_effect=lambda: next(clock)), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            result = farmer.main()
+        self.assertEqual(result, 0)
+        self.assertEqual(search.call_count, 1)
+        self.assertIn("90/90", output.getvalue())
+        driver.quit.assert_called_once()
+
+    def test_check_quota_mode_prints_summary_without_searching(self):
+        driver = Mock()
+        driver.current_window_handle = "tab-1"
+        quota = {"pc_points": 45, "pc_limit": 90, "mobile_points": 30, "mobile_limit": 60, "balance": 5000, "source": "rewards_api"}
+        with patch.object(farmer, "DEFAULT_CHROME_PROFILES_DIR", "/nonexistent_profiles_dir"), \
+                patch.object(farmer.sys, "argv", ["farmer", "--check-quota"]), \
+                patch.object(farmer, "init_driver", return_value=driver), \
+                patch.object(farmer, "get_rewards_quota", return_value=quota), \
+                patch.object(farmer, "search_query") as search, \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            result = farmer.main()
+        self.assertEqual(result, 0)
+        search.assert_not_called()
+        driver.quit.assert_called_once()
+        self.assertIn("PC 45/90 | Mobile 30/60", output.getvalue())
+
+    def test_get_rewards_quota_prefers_flyout_before_earn_page(self):
+        driver = Mock()
+        driver.execute_script.return_value = "EARNINGS\n84 / 90\n12 / 60"
+        with patch.object(farmer.time, "sleep"):
+            quota = farmer.get_rewards_quota(driver, rewards_tab="fly", return_tab="search")
+        driver.get.assert_called_once_with("https://www.bing.com/rewardsapp/flyout")
+        self.assertEqual(quota["pc_points"], 84)
+        self.assertEqual(quota["pc_limit"], 90)
+        self.assertEqual(quota["mobile_points"], 12)
+        self.assertEqual(quota["source"], "flyout")
+
+    def test_pc_uses_flyout_counter_to_track_and_stop_at_90(self):
+        driver = Mock()
+        driver.current_window_handle = "tab-1"
+        initial_quota = {"pc_points": 87, "pc_limit": 90, "mobile_points": 0, "mobile_limit": 60, "balance": None, "source": "flyout"}
+        clock = iter(range(1000))
+        with patch.object(farmer, "DEFAULT_CHROME_PROFILES_DIR", "/nonexistent_profiles_dir"), \
+                patch.object(farmer.sys, "argv", ["farmer", "--mode", "pc", "--searches", "40"]), \
+                patch.object(farmer, "init_driver", return_value=driver), \
+                patch.object(farmer, "wait_for_user_login", return_value=(1000, None)), \
+                patch.object(farmer, "get_rewards_quota", return_value=initial_quota), \
+                patch.object(farmer, "get_pc_flyout_points", return_value={"points": 90, "limit": 90, "isRewardsUser": True, "source": "flyout"}), \
+                patch.object(farmer, "get_rewards_info") as fallback_info, \
+                patch.object(farmer, "search_query") as search, \
+                patch.object(farmer.time, "sleep"), \
+                patch.object(farmer.time, "time", side_effect=lambda: next(clock)), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            result = farmer.main()
+        self.assertEqual(result, 0)
+        self.assertEqual(search.call_count, 1)
+        fallback_info.assert_not_called()
+        self.assertIn("87/90 -> 90/90", output.getvalue())
+        driver.quit.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

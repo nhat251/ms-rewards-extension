@@ -196,6 +196,216 @@ def init_driver(port=0, profile_path=None, headless=False, mobile=False, profile
     driver = webdriver.Chrome(options=options) if is_chrome else webdriver.Edge(options=options)
     return driver
 
+def _extract_counter_pair(items):
+    if not isinstance(items, list):
+        return None, None
+    valid = [
+        item for item in items
+        if isinstance(item, dict)
+        and isinstance(item.get("pointProgress"), (int, float))
+        and isinstance(item.get("pointProgressMax"), (int, float))
+        and item["pointProgressMax"] > 0
+    ]
+    if not valid:
+        return None, None
+    non_edge = [
+        item for item in valid
+        if "edge" not in " ".join(
+            str(item.get(field, "")) for field in ("title", "description", "name", "destinationUrl")
+        ).lower()
+    ]
+    chosen = non_edge[0] if non_edge else valid[0]
+    return int(chosen["pointProgress"]), int(chosen["pointProgressMax"])
+
+
+def parse_dashboard_userinfo(data):
+    if not isinstance(data, dict):
+        return None
+    root = data.get("dashboard") if isinstance(data.get("dashboard"), dict) else data
+    user_status = root.get("userStatus") if isinstance(root.get("userStatus"), dict) else {}
+    counters = user_status.get("counters") if isinstance(user_status.get("counters"), dict) else {}
+
+    pc_pts, pc_max = _extract_counter_pair(counters.get("pcSearch"))
+    mob_pts, mob_max = _extract_counter_pair(counters.get("mobileSearch"))
+    if pc_max is None and mob_max is None:
+        return None
+
+    user_info = root.get("userInfo") if isinstance(root.get("userInfo"), dict) else {}
+    is_user = user_info.get("isRewardsUser")
+    if is_user is False:
+        return None
+
+    balance = user_status.get("availablePoints")
+    return {
+        "pc_points": pc_pts,
+        "pc_limit": pc_max,
+        "mobile_points": mob_pts,
+        "mobile_limit": mob_max,
+        "balance": int(balance) if isinstance(balance, (int, float)) else None,
+        "isRewardsUser": True,
+        "source": "rewards_api",
+    }
+
+
+def parse_earn_breakdown_text(text):
+    if not isinstance(text, str) or not text.strip():
+        return None
+    pc_match = re.search(
+        r"(?:Desktop(?:\s+Bing)?\s+search|Tìm\s+kiếm\s+trên\s+(?:PC|máy\s+tính))[\s:]*?(\d+)\s*/\s*(\d+)",
+        text,
+        re.IGNORECASE,
+    )
+    mob_match = re.search(
+        r"(?:Mobile(?:\s+Bing)?\s+search|Tìm\s+kiếm\s+trên\s+(?:thiết\s+bị\s+di\s+động|điện\s+thoại))[\s:]*?(\d+)\s*/\s*(\d+)",
+        text,
+        re.IGNORECASE,
+    )
+    if not pc_match and not mob_match:
+        return None
+
+    pc_pts = pc_max = mob_pts = mob_max = None
+    if pc_match:
+        p, m = map(int, pc_match.groups())
+        if 0 <= p <= m and m > 0:
+            pc_pts, pc_max = p, m
+    if mob_match:
+        p, m = map(int, mob_match.groups())
+        if 0 <= p <= m and m > 0:
+            mob_pts, mob_max = p, m
+
+    if pc_max is None and mob_max is None:
+        return None
+
+    return {
+        "pc_points": pc_pts,
+        "pc_limit": pc_max,
+        "mobile_points": mob_pts,
+        "mobile_limit": mob_max,
+        "balance": None,
+        "isRewardsUser": True,
+        "source": "earn_dom",
+    }
+
+
+def parse_flyout_counters(text):
+    if not isinstance(text, str):
+        return None
+    match = re.search(r"EARNINGS[\s\S]*?(\d+)\s*/\s*(\d+)[\s\S]*?(\d+)\s*/\s*(\d+)", text, re.IGNORECASE)
+    if not match:
+        return None
+    pc_pts, pc_max, mob_pts, mob_max = map(int, match.groups())
+    if not (0 <= pc_pts <= pc_max and pc_max > 0 and 0 <= mob_pts <= mob_max and mob_max > 0):
+        return None
+    return {
+        "pc_points": pc_pts,
+        "pc_limit": pc_max,
+        "mobile_points": mob_pts,
+        "mobile_limit": mob_max,
+        "balance": None,
+        "isRewardsUser": True,
+        "source": "flyout",
+    }
+
+
+def get_flyout_counters(driver, search_tab=None, flyout_tab=None, stop_file=None):
+    """Đọc cả bộ đếm PC (X/90) và Mobile (Y/60) từ https://www.bing.com/rewardsapp/flyout."""
+    try:
+        if flyout_tab is not None:
+            driver.switch_to.window(flyout_tab)
+        driver.get("https://www.bing.com/rewardsapp/flyout")
+        interruptible_sleep(2.5, stop_file)
+        text = driver.execute_script("return document.body ? document.body.innerText : ''")
+        return parse_flyout_counters(text)
+    except (NoSuchWindowException, InvalidSessionIdException, StopRequested):
+        raise
+    except Exception:
+        return None
+    finally:
+        if search_tab is not None:
+            try:
+                driver.switch_to.window(search_tab)
+            except (NoSuchWindowException, InvalidSessionIdException):
+                raise
+            except Exception:
+                pass
+
+
+def get_pc_flyout_points(driver, search_tab, flyout_tab, stop_file=None):
+    """Đọc điểm PC Search (X/90) từ tab flyout rồi quay lại tab tìm kiếm."""
+    counters = get_flyout_counters(driver, search_tab=search_tab, flyout_tab=flyout_tab, stop_file=stop_file)
+    if counters and counters.get("pc_limit") and counters.get("pc_points") is not None:
+        return {
+            "points": counters["pc_points"],
+            "limit": counters["pc_limit"],
+            "isRewardsUser": True,
+            "source": "flyout",
+        }
+    return None
+
+
+def get_rewards_quota(driver, rewards_tab=None, return_tab=None, stop_file=None, try_flyout=True):
+    """Đọc hạn mức PC (X/90) và Mobile (Y/60): ưu tiên flyout, fallback rewards.bing.com."""
+    if try_flyout:
+        flyout_counters = get_flyout_counters(driver, search_tab=return_tab, flyout_tab=rewards_tab, stop_file=stop_file)
+        if flyout_counters:
+            return flyout_counters
+
+    try:
+        if rewards_tab is not None:
+            driver.switch_to.window(rewards_tab)
+        driver.get("https://rewards.bing.com/earn")
+        interruptible_sleep(2.5, stop_file)
+
+        api_data = driver.execute_script("""
+            return (async () => {
+                try {
+                    const res = await fetch('/api/getuserinfo?type=1&_t=' + Date.now(), {
+                        credentials: 'include',
+                        cache: 'no-store',
+                        headers: { Accept: 'application/json, text/plain, */*' }
+                    });
+                    if (res.ok) return await res.json();
+                } catch (e) {}
+                if (window.dashboard && typeof window.dashboard === 'object') {
+                    return window.dashboard;
+                }
+                return null;
+            })();
+        """)
+        parsed = parse_dashboard_userinfo(api_data)
+        if parsed:
+            return parsed
+
+        clicked = driver.execute_script("""
+            const candidates = Array.from(document.querySelectorAll('a, button, [role="button"], span, div'));
+            const target = candidates.find((el) => {
+                const txt = (el.innerText || '').trim();
+                return /Points breakdown|Chi tiết điểm/i.test(txt) && txt.length < 40;
+            });
+            if (target) {
+                target.click();
+                return true;
+            }
+            return false;
+        """)
+        if clicked:
+            interruptible_sleep(1.2, stop_file)
+        body_text = driver.execute_script("return document.body ? document.body.innerText : ''")
+        return parse_earn_breakdown_text(body_text)
+    except (NoSuchWindowException, InvalidSessionIdException, StopRequested):
+        raise
+    except Exception:
+        return None
+    finally:
+        if return_tab is not None:
+            try:
+                driver.switch_to.window(return_tab)
+            except (NoSuchWindowException, InvalidSessionIdException):
+                raise
+            except Exception:
+                pass
+
+
 def parse_mobile_flyout_points(text):
     match = re.search(r"EARNINGS[\s\S]*?\d+\s*/\s*\d+[\s\S]*?(\d+)\s*/\s*(\d+)", text, re.IGNORECASE)
     if match:
@@ -212,7 +422,18 @@ def get_mobile_flyout_points(driver, search_tab, flyout_tab, stop_file=None):
         driver.get("https://www.bing.com/rewardsapp/flyout")
         interruptible_sleep(2.5, stop_file)
         text = driver.execute_script("return document.body ? document.body.innerText : ''")
-        return parse_mobile_flyout_points(text)
+        parsed = parse_mobile_flyout_points(text)
+        if parsed:
+            return parsed
+        quota = get_rewards_quota(driver, stop_file=stop_file, try_flyout=False)
+        if quota and quota.get("mobile_limit") and quota.get("mobile_points") is not None:
+            return {
+                "points": quota["mobile_points"],
+                "limit": quota["mobile_limit"],
+                "isRewardsUser": True,
+                "source": quota["source"],
+            }
+        return None
     except (NoSuchWindowException, InvalidSessionIdException, StopRequested):
         raise
     except Exception:
@@ -359,18 +580,30 @@ def resolve_profile_targets(args, parser):
     return targets
 
 
+def format_quota_summary(profile_name, quota):
+    pc_str = f"{quota['pc_points']}/{quota['pc_limit']}" if quota.get("pc_limit") else "?/?"
+    mob_str = f"{quota['mobile_points']}/{quota['mobile_limit']}" if quota.get("mobile_limit") else "?/?"
+    bal_str = f" | Tổng: {quota['balance']:,} pts" if quota.get("balance") is not None else ""
+    return f"📊 [{profile_name}] Hạn mức hôm nay: PC {pc_str} | Mobile {mob_str}{bal_str}"
+
+
 def run_single_phase(args, is_mobile, profile_name, profile_path, profile_directory):
     mode_str = "Mobile (Android Edge / Pixel 8)" if is_mobile else "PC Desktop"
     mode_short = "Mobile" if is_mobile else "PC"
+    if getattr(args, "check_quota", False):
+        mode_str = "Kiểm tra hạn mức (Rewards Dashboard)"
+        mode_short = "Quota"
     print("\n" + "=" * 60)
     print(f"🌟 MICROSOFT REWARDS AUTO SEARCH [{profile_name}] - {mode_short} 🌟")
     print("=" * 60)
-    print(f"⚙️ Chế độ: {mode_str} | {args.searches} lượt tìm kiếm | Giãn cách: {args.interval}s | Cần tăng +3 điểm")
+    if not getattr(args, "check_quota", False) and not getattr(args, "login_only", False):
+        print(f"⚙️ Chế độ: {mode_str} | {args.searches} lượt tìm kiếm | Giãn cách: {args.interval}s | Cần tăng +3 điểm")
 
     driver = None
     success_count = 0
     current_points = None
     mobile_limit = None
+    known_quota = None
     try:
         check_stop_requested(args.stop_file)
         driver_kwargs = {
@@ -388,6 +621,7 @@ def run_single_phase(args, is_mobile, profile_name, profile_path, profile_direct
         used_keywords = set()
         search_tab = driver.current_window_handle
         flyout_tab = None
+        rewards_tab = None
         if is_mobile:
             driver.switch_to.new_window("tab")
             flyout_tab = driver.current_window_handle
@@ -411,7 +645,32 @@ def run_single_phase(args, is_mobile, profile_name, profile_path, profile_direct
                 "mode": mode_short,
                 "success_count": 0,
                 "points": None,
-                "limit": None
+                "limit": None,
+                "known_quota": None,
+            }
+
+        if getattr(args, "check_quota", False):
+            known_quota = get_rewards_quota(driver, stop_file=args.stop_file)
+            if not known_quota:
+                print(f"⚠️ [{profile_name}] Chưa đọc được hạn mức trực tiếp (có thể chưa đăng nhập Bing/Rewards).")
+                return {
+                    "exit_code": 1,
+                    "profile": profile_name,
+                    "mode": mode_short,
+                    "success_count": 0,
+                    "points": None,
+                    "limit": None,
+                    "known_quota": None,
+                }
+            print(format_quota_summary(profile_name, known_quota))
+            return {
+                "exit_code": 0,
+                "profile": profile_name,
+                "mode": mode_short,
+                "success_count": 0,
+                "points": known_quota.get("balance"),
+                "limit": None,
+                "known_quota": known_quota,
             }
 
         login_kwargs = {
@@ -422,6 +681,35 @@ def run_single_phase(args, is_mobile, profile_name, profile_path, profile_direct
         if args.stop_file:
             login_kwargs["stop_file"] = args.stop_file
         current_points, mobile_limit = wait_for_user_login(driver, **login_kwargs)
+
+        pc_points_start = None
+        pc_current_points = None
+        pc_limit = None
+        pc_earned = 0
+
+        if not is_mobile:
+            driver.switch_to.new_window("tab")
+            rewards_tab = driver.current_window_handle
+            driver.switch_to.window(search_tab)
+            known_quota = get_rewards_quota(driver, rewards_tab, search_tab, stop_file=args.stop_file)
+            if known_quota:
+                print(format_quota_summary(profile_name, known_quota))
+                if known_quota.get("pc_limit") and known_quota.get("pc_points") is not None:
+                    pc_points_start = known_quota["pc_points"]
+                    pc_current_points = known_quota["pc_points"]
+                    pc_limit = known_quota["pc_limit"]
+                    if pc_points_start >= pc_limit:
+                        print(f"\n🎉 [{profile_name}] Đã đạt 100% hạn ngạch PC ({pc_points_start}/{pc_limit}) hôm nay! Bỏ qua pha PC.")
+                        return {
+                            "exit_code": 0,
+                            "profile": profile_name,
+                            "mode": mode_short,
+                            "success_count": 0,
+                            "points": pc_points_start,
+                            "limit": pc_limit,
+                            "known_quota": known_quota,
+                        }
+
         if is_mobile and mobile_limit and current_points >= mobile_limit:
             print(f"\n🎉 [{profile_name}] Đã đạt 100% hạn ngạch Mobile ({current_points}/{mobile_limit}) hôm nay!")
             return {
@@ -430,7 +718,8 @@ def run_single_phase(args, is_mobile, profile_name, profile_path, profile_direct
                 "mode": mode_short,
                 "success_count": 0,
                 "points": current_points,
-                "limit": mobile_limit
+                "limit": mobile_limit,
+                "known_quota": known_quota,
             }
         consecutive_no_increase = 0
 
@@ -439,7 +728,10 @@ def run_single_phase(args, is_mobile, profile_name, profile_path, profile_direct
             driver.switch_to.window(search_tab)
             kw = generate_random_keyword(used_keywords)
             print(f"\n[{search_idx}/{args.searches}] 🔎 Tìm kiếm từ khoá: '{kw}'")
-            print(f"   📊 Điểm trước khi search: {current_points}")
+            if not is_mobile and pc_current_points is not None and pc_limit:
+                print(f"   📊 Điểm PC trước khi search: {pc_current_points}/{pc_limit} (tổng: {current_points})")
+            else:
+                print(f"   📊 Điểm trước khi search: {current_points}")
 
             search_query(driver, kw)
 
@@ -448,40 +740,91 @@ def run_single_phase(args, is_mobile, profile_name, profile_path, profile_direct
             increased = False
             start_check = time.time()
             new_points = current_points
+            last_diff = 0
+            pc_verified_by_flyout = False
 
             # Polling tối đa 20s để chờ Bing cập nhật điểm
             while time.time() - start_check < 20:
                 interruptible_sleep(2, args.stop_file)
                 flyout_kwargs = {"stop_file": args.stop_file} if args.stop_file else {}
-                info = get_mobile_flyout_points(driver, search_tab, flyout_tab, **flyout_kwargs) if is_mobile else get_rewards_info(driver)
+                if is_mobile:
+                    info = get_mobile_flyout_points(driver, search_tab, flyout_tab, **flyout_kwargs)
+                    if info and info.get("points") is not None and (info["points"] - current_points >= 3):
+                        new_points = info["points"]
+                        last_diff = new_points - current_points
+                        increased = True
+                        print(f"   🎉 [THÀNH CÔNG] Điểm đã tăng +{last_diff} điểm! ({current_points} -> {new_points})")
+                        current_points = new_points
+                        consecutive_no_increase = 0
+                        success_count += 1
+                        break
+                    continue
+
+                if pc_current_points is not None:
+                    pc_info = get_pc_flyout_points(driver, search_tab, rewards_tab, **flyout_kwargs)
+                    if pc_info and pc_info.get("points") is not None:
+                        if pc_info["points"] - pc_current_points >= 3:
+                            last_diff = pc_info["points"] - pc_current_points
+                            old_pc = pc_current_points
+                            pc_current_points = pc_info["points"]
+                            pc_limit = pc_info.get("limit") or pc_limit
+                            current_points += last_diff
+                            increased = True
+                            pc_verified_by_flyout = True
+                            print(f"   🎉 [THÀNH CÔNG] Điểm PC đã tăng +{last_diff} điểm! ({old_pc}/{pc_limit} -> {pc_current_points}/{pc_limit})")
+                            consecutive_no_increase = 0
+                            success_count += 1
+                            break
+                        continue
+
+                info = get_rewards_info(driver)
                 if info and info.get("points") is not None and (info["points"] - current_points >= 3):
                     new_points = info["points"]
-                    diff = new_points - current_points
+                    last_diff = new_points - current_points
                     increased = True
-                    print(f"   🎉 [THÀNH CÔNG] Điểm đã tăng +{diff} điểm! ({current_points} -> {new_points})")
+                    print(f"   🎉 [THÀNH CÔNG] Điểm đã tăng +{last_diff} điểm! ({current_points} -> {new_points})")
                     current_points = new_points
                     consecutive_no_increase = 0
                     success_count += 1
                     break
 
-                if not is_mobile:
-                    # Làm mới (refresh) trang để nhận điểm cập nhật mới nhất từ máy chủ Bing
-                    interruptible_sleep(1.5, args.stop_file)
-                    driver.refresh()
-                    interruptible_sleep(1.5, args.stop_file)
-                    info = get_rewards_info(driver)
-                    if info and info.get("points") is not None:
-                        new_points = info["points"]
-                        diff = new_points - current_points
-                        if diff >= 3:
-                            increased = True
-                            print(f"   🎉 [THÀNH CÔNG] Điểm đã tăng +{diff} điểm! ({current_points} -> {new_points})")
-                            current_points = new_points
-                            consecutive_no_increase = 0
-                            success_count += 1
-                            break
-                        elif diff > 0:
-                            print(f"   ℹ️ Điểm tăng nhẹ: +{diff} điểm ({current_points} -> {new_points}). Tiếp tục kiểm tra...")
+                # Làm mới (refresh) trang để nhận điểm cập nhật mới nhất từ máy chủ Bing
+                interruptible_sleep(1.5, args.stop_file)
+                driver.refresh()
+                interruptible_sleep(1.5, args.stop_file)
+                info = get_rewards_info(driver)
+                if info and info.get("points") is not None:
+                    new_points = info["points"]
+                    last_diff = new_points - current_points
+                    if last_diff >= 3:
+                        increased = True
+                        print(f"   🎉 [THÀNH CÔNG] Điểm đã tăng +{last_diff} điểm! ({current_points} -> {new_points})")
+                        current_points = new_points
+                        consecutive_no_increase = 0
+                        success_count += 1
+                        break
+                    elif last_diff > 0:
+                        print(f"   ℹ️ Điểm tăng nhẹ: +{last_diff} điểm ({current_points} -> {new_points}). Tiếp tục kiểm tra...")
+
+            if not is_mobile and increased and pc_limit:
+                if pc_verified_by_flyout and pc_current_points is not None:
+                    if pc_current_points >= pc_limit:
+                        print(f"\n🎉 [{profile_name}] Đã đạt 100% hạn ngạch PC ({pc_current_points}/{pc_limit})!")
+                        break
+                elif pc_points_start is not None:
+                    pc_earned += last_diff
+                    if pc_points_start + pc_earned >= pc_limit:
+                        refreshed = get_rewards_quota(driver, rewards_tab, search_tab, stop_file=args.stop_file)
+                        if refreshed:
+                            known_quota = refreshed
+                            if refreshed.get("pc_limit") and refreshed.get("pc_points") is not None:
+                                if refreshed["pc_points"] >= refreshed["pc_limit"]:
+                                    print(f"\n🎉 [{profile_name}] Đã đạt 100% hạn ngạch PC ({refreshed['pc_points']}/{refreshed['pc_limit']})!")
+                                    break
+                                pc_points_start = refreshed["pc_points"]
+                                pc_current_points = refreshed["pc_points"]
+                                pc_limit = refreshed["pc_limit"]
+                                pc_earned = 0
 
             if is_mobile and mobile_limit and current_points >= mobile_limit:
                 print(f"\n🎉 [{profile_name}] Đã đạt 100% hạn ngạch Mobile ({current_points}/{mobile_limit})!")
@@ -510,18 +853,19 @@ def run_single_phase(args, is_mobile, profile_name, profile_path, profile_direct
             "mode": mode_short,
             "success_count": success_count,
             "points": current_points,
-            "limit": mobile_limit
+            "limit": mobile_limit,
+            "known_quota": known_quota,
         }
 
     except (KeyboardInterrupt, StopRequested):
         print("\n👋 Đã huỷ bởi người dùng.")
-        return {"exit_code": 130, "profile": profile_name, "mode": mode_short, "success_count": success_count, "points": current_points, "limit": mobile_limit}
+        return {"exit_code": 130, "profile": profile_name, "mode": mode_short, "success_count": success_count, "points": current_points, "limit": mobile_limit, "known_quota": known_quota}
     except (NoSuchWindowException, InvalidSessionIdException):
         print("\n🛑 Tab tìm kiếm, tab Rewards hoặc phiên Edge đã đóng. Chạy lại script và giữ cả hai tab mở.")
-        return {"exit_code": 1, "profile": profile_name, "mode": mode_short, "success_count": success_count, "points": current_points, "limit": mobile_limit}
+        return {"exit_code": 1, "profile": profile_name, "mode": mode_short, "success_count": success_count, "points": current_points, "limit": mobile_limit, "known_quota": known_quota}
     except Exception as e:
         print(f"\n❌ Có lỗi xảy ra: {e}")
-        return {"exit_code": 1, "profile": profile_name, "mode": mode_short, "success_count": success_count, "points": current_points, "limit": mobile_limit}
+        return {"exit_code": 1, "profile": profile_name, "mode": mode_short, "success_count": success_count, "points": current_points, "limit": mobile_limit, "known_quota": known_quota}
     finally:
         print("🚪 Đóng trình duyệt...")
         try:
@@ -541,6 +885,7 @@ def main():
     parser.add_argument("--profile-directory", type=str, default=None, help="Tên thư mục con trong User Data (VD: 'Profile 1') khi dùng 1 profile")
     parser.add_argument("--headless", action="store_true", help="Chạy ẩn (Headless mode)")
     parser.add_argument("--login-only", action="store_true", help="Chỉ mở trình duyệt để đăng nhập và lưu phiên rồi thoát")
+    parser.add_argument("--check-quota", action="store_true", help="Chỉ kiểm tra hạn mức PC/Mobile hôm nay rồi thoát")
     parser.add_argument("--browser", choices=["edge", "chrome"], default="chrome", help="Trình duyệt sử dụng: chrome (mặc định) hoặc edge")
     parser.add_argument("--stop-file", type=str, default=None, help="Đường dẫn file cờ báo dừng từ giao diện GUI")
     parser.add_argument("--mode", choices=["both", "pc", "mobile"], default=None, help="Chế độ chạy: both (PC rồi Mobile, mặc định), pc, hoặc mobile")
@@ -549,15 +894,34 @@ def main():
     if args.searches <= 0 or not 0 < args.interval < float("inf") or not 0 <= args.port <= 65535:
         parser.error("--searches và --interval phải lớn hơn 0; --port phải trong khoảng 0–65535.")
 
-    phases = [False] if args.login_only else resolve_modes(args, parser)
+    phases = [False] if (args.login_only or args.check_quota) else resolve_modes(args, parser)
     targets = resolve_profile_targets(args, parser)
 
     if args.port and any(phases):
         parser.error("Chế độ Mobile/Both cần mở Edge riêng với --port 0 để áp dụng mobileEmulation.")
 
     results = []
+    known_quota_by_profile = {}
     for target_idx, target in enumerate(targets):
         for phase_idx, is_mobile in enumerate(phases):
+            if is_mobile:
+                cached = known_quota_by_profile.get(target["name"])
+                if cached and cached.get("mobile_limit") and cached.get("mobile_points") is not None:
+                    if cached["mobile_points"] >= cached["mobile_limit"]:
+                        print(
+                            f"\n⏭️ [{target['name']}] Đã đạt 100% hạn ngạch Mobile "
+                            f"({cached['mobile_points']}/{cached['mobile_limit']}), bỏ qua pha Mobile!"
+                        )
+                        results.append({
+                            "exit_code": 0,
+                            "profile": target["name"],
+                            "mode": "Mobile (Skip)",
+                            "success_count": 0,
+                            "points": cached["mobile_points"],
+                            "limit": cached["mobile_limit"],
+                            "known_quota": cached,
+                        })
+                        continue
             if target_idx > 0 or phase_idx > 0:
                 try:
                     interruptible_sleep(2, args.stop_file)
@@ -570,6 +934,8 @@ def main():
                 profile_path=target["profile_path"],
                 profile_directory=target["profile_directory"]
             )
+            if res.get("known_quota"):
+                known_quota_by_profile[target["name"]] = res["known_quota"]
             results.append(res)
             if res["exit_code"] == 130:
                 return 130
