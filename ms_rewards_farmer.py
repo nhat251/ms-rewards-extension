@@ -642,11 +642,22 @@ def scan_flyout_daily_set_cards(driver):
 
         const dsWrap = doc.querySelector('.mfo_c_ds');
         const dsText = dsWrap ? (dsWrap.innerText || '').trim() : '';
-        if (dsCards.length === 0 && dsWrap && /(awesome|come back tomorrow|all set for today|completed.*daily set|quay lại vào ngày mai|hoàn thành)/i.test(dsText)) {
+        const streakEl = dsWrap ? dsWrap.querySelector('.streak_cont, .check-cont') : null;
+        const streakChecks = dsWrap ? dsWrap.querySelectorAll('.check-cont svg.correctCircle, .streak_cont svg.correctCircle').length : 0;
+        if (
+            dsCards.length === 0 &&
+            dsWrap &&
+            (
+                streakChecks >= 3 ||
+                !!streakEl ||
+                /(awesome|nice work|great job|way to go|come back tomorrow|more days? to go|unlocking your|all set for today|completed.*daily set|quay lại vào ngày mai|hoàn thành)/i.test(dsText)
+            )
+        ) {
+            const doneCount = streakChecks >= 1 ? streakChecks : 3;
             return {
                 hasContent: textAll.length > 0,
-                totalCards: 3,
-                completedCards: 3,
+                totalCards: doneCount,
+                completedCards: doneCount,
                 pending: [],
                 allCompleted: true,
             };
