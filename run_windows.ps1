@@ -7,9 +7,11 @@ $ErrorActionPreference = "Stop"
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $FarmerScript = Join-Path $ScriptDir "ms_rewards_farmer.py"
+$GuiScript = Join-Path $ScriptDir "ms_rewards_gui.py"
 $RequirementsFile = Join-Path $ScriptDir "requirements.txt"
 $VenvDir = Join-Path $env:LOCALAPPDATA "ms-rewards-venv"
 $VenvPython = Join-Path $VenvDir "Scripts\python.exe"
+$VenvPythonw = Join-Path $VenvDir "Scripts\pythonw.exe"
 $SeleniumPkg = Join-Path $VenvDir "Lib\site-packages\selenium"
 
 if (-not (Test-Path $VenvPython)) {
@@ -37,11 +39,19 @@ if (-not (Test-Path $SeleniumPkg)) {
 
 $env:PYTHONUTF8 = "1"
 
-if (-not $FarmerArgs) {
-    $FarmerArgs = @()
+if (-not $FarmerArgs -or $FarmerArgs.Count -eq 0) {
+    Write-Host "Dang mo giao dien MS Rewards Auto Farmer..."
+    if (Test-Path $VenvPythonw) {
+        Start-Process -FilePath $VenvPythonw -ArgumentList "`"$GuiScript`"" -WorkingDirectory $env:USERPROFILE
+        exit 0
+    }
+    $ErrorActionPreference = "Continue"
+    & $VenvPython $GuiScript
+    exit $LASTEXITCODE
 }
 
-Write-Host "Dang chay: $VenvPython $FarmerScript $($FarmerArgs -join ' ')"
+$CliArgs = @($FarmerArgs | Where-Object { $_ -ne "--cli" })
+Write-Host "Dang chay CLI: $VenvPython $FarmerScript $($CliArgs -join ' ')"
 $ErrorActionPreference = "Continue"
-& $VenvPython $FarmerScript @FarmerArgs
+& $VenvPython $FarmerScript @CliArgs
 exit $LASTEXITCODE
