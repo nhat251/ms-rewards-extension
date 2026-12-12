@@ -15,8 +15,8 @@ import urllib.parse
 
 # Đảm bảo unbuffered stdout/stderr khi chạy nền để log realtime
 try:
-    sys.stdout.reconfigure(line_buffering=True)
-    sys.stderr.reconfigure(line_buffering=True)
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
 except Exception:
     pass
 
@@ -121,7 +121,7 @@ def get_rewards_info(driver):
     except Exception:
         return None
 
-def init_driver(port=0, profile_path=None, headless=False, mobile=False):
+def init_driver(port=0, profile_path=None, headless=False, mobile=False, profile_directory=None):
     options = Options()
 
     # Kiểm tra xem có Edge nào đang mở với remote debugging không
@@ -135,6 +135,8 @@ def init_driver(port=0, profile_path=None, headless=False, mobile=False):
             profile_path = os.path.expanduser("~/.edge_rewards_profile")
         print(f"🚀 Khởi chạy Edge với profile riêng biệt tại: {profile_path}")
         options.add_argument(f"--user-data-dir={profile_path}")
+        if profile_directory:
+            options.add_argument(f"--profile-directory={profile_directory}")
         options.add_argument("--no-first-run")
         options.add_argument("--no-default-browser-check")
         if headless:
@@ -226,40 +228,92 @@ def search_query(driver, query):
         print(f"⚠️ Không tìm thấy ô search hoặc lỗi nhập: {e}. Thử mở trực tiếp URL...")
         driver.get(f"https://www.bing.com/search?q={urllib.parse.quote(query)}")
 
-def main():
-    parser = argparse.ArgumentParser(description="Microsoft Rewards Bing Auto Search")
-    parser.add_argument("--searches", type=int, default=35, help="Số lần tìm kiếm tối đa (mặc định: 35)")
-    parser.add_argument("--interval", type=float, default=5.0, help="Thời gian nghỉ giữa các lần tìm kiếm (giây, mặc định: 5.0)")
-    parser.add_argument("--port", type=int, default=0, help="0: mở Edge riêng (mặc định); cổng CDP khác: kết nối Edge desktop có sẵn")
-    parser.add_argument("--profile", type=str, default=None, help="Đường dẫn profile trình duyệt Edge")
-    parser.add_argument("--headless", action="store_true", help="Chạy ẩn (Headless mode)")
-    parser.add_argument("--mobile", action="store_true", help="Giả lập thiết bị di động (Mobile Search Rewards)")
-    args = parser.parse_args()
-    if args.searches <= 0 or not 0 < args.interval < float("inf") or not 0 <= args.port <= 65535:
-        parser.error("--searches và --interval phải lớn hơn 0; --port phải trong khoảng 0–65535.")
+def resolve_modes(args, parser):
+    if args.mobile and args.mode == "pc":
+        parser.error("Không thể dùng --mobile cùng lúc với --mode pc.")
+    if args.mobile or args.mode == "mobile":
+        return [True]
+    if args.mode == "pc":
+        return [False]
+    return [False, True]
 
-    mode_str = "Mobile (Android Edge / Pixel 8)" if args.mobile else "PC Desktop"
-    print("=" * 60)
-    print("🌟 MICROSOFT REWARDS AUTO SEARCH - EDGE AUTOMATION 🌟")
+
+def resolve_profile_targets(args, parser):
+    if not args.profiles:
+        label = args.profile_directory or (os.path.basename(os.path.normpath(args.profile)) if args.profile else "default")
+        return [{
+            "name": label,
+            "profile_path": args.profile,
+            "profile_directory": args.profile_directory
+        }]
+
+    if args.profile_directory:
+        parser.error("--profile-directory chỉ dùng khi chạy 1 profile, không dùng chung với --profiles.")
+
+    names = []
+    for raw in args.profiles:
+        for item in raw.split(","):
+            cleaned = item.strip()
+            if cleaned and cleaned not in names:
+                names.append(cleaned)
+
+    if not names:
+        parser.error("--profiles cần ít nhất một tên/số profile hợp lệ (VD: --profiles 1 2 3).")
+
+    base_dir = args.profile or os.path.expanduser("~/.edge_rewards_profiles")
+    targets = []
+    for name in names:
+        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("_") or "profile"
+        folder_name = safe_name if safe_name.lower().startswith("profile") else f"profile_{safe_name}"
+        targets.append({
+            "name": name,
+            "profile_path": os.path.join(base_dir, folder_name),
+            "profile_directory": None
+        })
+    return targets
+
+
+def run_single_phase(args, is_mobile, profile_name, profile_path, profile_directory):
+    mode_str = "Mobile (Android Edge / Pixel 8)" if is_mobile else "PC Desktop"
+    mode_short = "Mobile" if is_mobile else "PC"
+    print("\n" + "=" * 60)
+    print(f"🌟 MICROSOFT REWARDS AUTO SEARCH [{profile_name}] - {mode_short} 🌟")
     print("=" * 60)
     print(f"⚙️ Chế độ: {mode_str} | {args.searches} lượt tìm kiếm | Giãn cách: {args.interval}s | Cần tăng +3 điểm")
 
     driver = None
+    success_count = 0
+    current_points = None
+    mobile_limit = None
     try:
-        driver = init_driver(port=args.port, profile_path=args.profile, headless=args.headless, mobile=args.mobile)
+        driver_kwargs = {
+            "port": args.port,
+            "profile_path": profile_path,
+            "headless": args.headless,
+            "mobile": is_mobile
+        }
+        if profile_directory:
+            driver_kwargs["profile_directory"] = profile_directory
+        driver = init_driver(**driver_kwargs)
         used_keywords = set()
         search_tab = driver.current_window_handle
         flyout_tab = None
-        if args.mobile:
+        if is_mobile:
             driver.switch_to.new_window("tab")
             flyout_tab = driver.current_window_handle
             driver.switch_to.window(search_tab)
 
-        current_points, mobile_limit = wait_for_user_login(driver, mobile=args.mobile, search_tab=search_tab, flyout_tab=flyout_tab)
-        if args.mobile and mobile_limit and current_points >= mobile_limit:
-            print(f"\n🎉 Đã đạt 100% hạn ngạch Mobile ({current_points}/{mobile_limit}) hôm nay!")
-            return 0
-        success_count = 0
+        current_points, mobile_limit = wait_for_user_login(driver, mobile=is_mobile, search_tab=search_tab, flyout_tab=flyout_tab)
+        if is_mobile and mobile_limit and current_points >= mobile_limit:
+            print(f"\n🎉 [{profile_name}] Đã đạt 100% hạn ngạch Mobile ({current_points}/{mobile_limit}) hôm nay!")
+            return {
+                "exit_code": 0,
+                "profile": profile_name,
+                "mode": mode_short,
+                "success_count": 0,
+                "points": current_points,
+                "limit": mobile_limit
+            }
         consecutive_no_increase = 0
 
         for search_idx in range(1, args.searches + 1):
@@ -279,7 +333,7 @@ def main():
             # Polling tối đa 20s để chờ Bing cập nhật điểm
             while time.time() - start_check < 20:
                 time.sleep(2)
-                info = get_mobile_flyout_points(driver, search_tab, flyout_tab) if args.mobile else get_rewards_info(driver)
+                info = get_mobile_flyout_points(driver, search_tab, flyout_tab) if is_mobile else get_rewards_info(driver)
                 if info and info.get("points") is not None and (info["points"] - current_points >= 3):
                     new_points = info["points"]
                     diff = new_points - current_points
@@ -290,7 +344,7 @@ def main():
                     success_count += 1
                     break
 
-                if not args.mobile:
+                if not is_mobile:
                     # Làm mới (refresh) trang để nhận điểm cập nhật mới nhất từ máy chủ Bing
                     time.sleep(1.5)
                     driver.refresh()
@@ -309,8 +363,8 @@ def main():
                         elif diff > 0:
                             print(f"   ℹ️ Điểm tăng nhẹ: +{diff} điểm ({current_points} -> {new_points}). Tiếp tục kiểm tra...")
 
-            if args.mobile and mobile_limit and current_points >= mobile_limit:
-                print(f"\n🎉 Đã đạt 100% hạn ngạch Mobile ({current_points}/{mobile_limit})!")
+            if is_mobile and mobile_limit and current_points >= mobile_limit:
+                print(f"\n🎉 [{profile_name}] Đã đạt 100% hạn ngạch Mobile ({current_points}/{mobile_limit})!")
                 break
 
             if not increased:
@@ -327,19 +381,27 @@ def main():
             time.sleep(args.interval)
 
         print("\n" + "=" * 60)
-        print(f"🏁 Hoàn thành phiên tìm kiếm! Số lần cộng điểm thành công: {success_count}")
+        print(f"🏁 Hoàn thành phiên [{profile_name} - {mode_short}]! Số lần cộng điểm thành công: {success_count}")
         print(f"🏆 Tổng điểm hiện tại: {current_points}")
         print("=" * 60)
+        return {
+            "exit_code": 0,
+            "profile": profile_name,
+            "mode": mode_short,
+            "success_count": success_count,
+            "points": current_points,
+            "limit": mobile_limit
+        }
 
     except KeyboardInterrupt:
         print("\n👋 Đã huỷ bởi người dùng.")
-        return 130
+        return {"exit_code": 130, "profile": profile_name, "mode": mode_short, "success_count": success_count, "points": current_points, "limit": mobile_limit}
     except (NoSuchWindowException, InvalidSessionIdException):
         print("\n🛑 Tab tìm kiếm, tab Rewards hoặc phiên Edge đã đóng. Chạy lại script và giữ cả hai tab mở.")
-        return 1
+        return {"exit_code": 1, "profile": profile_name, "mode": mode_short, "success_count": success_count, "points": current_points, "limit": mobile_limit}
     except Exception as e:
         print(f"\n❌ Có lỗi xảy ra: {e}")
-        return 1
+        return {"exit_code": 1, "profile": profile_name, "mode": mode_short, "success_count": success_count, "points": current_points, "limit": mobile_limit}
     finally:
         print("🚪 Đóng trình duyệt...")
         try:
@@ -347,7 +409,56 @@ def main():
                 driver.quit()
         except Exception:
             pass
-    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Microsoft Rewards Bing Auto Search")
+    parser.add_argument("--searches", type=int, default=40, help="Số lần tìm kiếm tối đa mỗi chế độ (mặc định: 40)")
+    parser.add_argument("--interval", type=float, default=3.0, help="Thời gian nghỉ giữa các lần tìm kiếm (giây, mặc định: 3.0)")
+    parser.add_argument("--port", type=int, default=0, help="0: mở Edge riêng (mặc định); cổng CDP khác: kết nối Edge desktop có sẵn")
+    parser.add_argument("--profile", type=str, default=None, help="Đường dẫn thư mục profile Edge (hoặc thư mục gốc khi dùng --profiles)")
+    parser.add_argument("--profiles", nargs="+", default=None, help="Danh sách profile chạy tuần tự (VD: --profiles 1 2 3 hoặc 1,2,3)")
+    parser.add_argument("--profile-directory", type=str, default=None, help="Tên thư mục con trong User Data (VD: 'Profile 1') khi dùng 1 profile")
+    parser.add_argument("--headless", action="store_true", help="Chạy ẩn (Headless mode)")
+    parser.add_argument("--mode", choices=["both", "pc", "mobile"], default=None, help="Chế độ chạy: both (PC rồi Mobile, mặc định), pc, hoặc mobile")
+    parser.add_argument("--mobile", action="store_true", help="Chỉ chạy giả lập thiết bị di động (tương đương --mode mobile)")
+    args = parser.parse_args()
+    if args.searches <= 0 or not 0 < args.interval < float("inf") or not 0 <= args.port <= 65535:
+        parser.error("--searches và --interval phải lớn hơn 0; --port phải trong khoảng 0–65535.")
+
+    phases = resolve_modes(args, parser)
+    targets = resolve_profile_targets(args, parser)
+
+    if args.port and any(phases):
+        parser.error("Chế độ Mobile/Both cần mở Edge riêng với --port 0 để áp dụng mobileEmulation.")
+
+    results = []
+    for target_idx, target in enumerate(targets):
+        for phase_idx, is_mobile in enumerate(phases):
+            if target_idx > 0 or phase_idx > 0:
+                time.sleep(2)
+            res = run_single_phase(
+                args=args,
+                is_mobile=is_mobile,
+                profile_name=target["name"],
+                profile_path=target["profile_path"],
+                profile_directory=target["profile_directory"]
+            )
+            results.append(res)
+            if res["exit_code"] == 130:
+                return 130
+
+    if len(results) > 1:
+        print("\n" + "=" * 60)
+        print("📋 TỔNG KẾT TẤT CẢ PROFILE")
+        print("=" * 60)
+        for res in results:
+            status = "✅" if res["exit_code"] == 0 else "❌"
+            pts = f"{res['points']}/{res['limit']}" if res["limit"] else f"{res['points']}"
+            print(f"{status} [{res['profile']}] {res['mode']}: +{res['success_count']} lượt thành công | Điểm: {pts}")
+        print("=" * 60)
+
+    return 0 if all(res["exit_code"] == 0 for res in results) else 1
 
 if __name__ == "__main__":
     sys.exit(main())

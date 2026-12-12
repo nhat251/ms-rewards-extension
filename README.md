@@ -4,6 +4,30 @@ Tiện ích mở rộng (Manifest V3) chuẩn Microsoft Edge và Chromium giúp 
 
 Nếu chế độ Mobile của extension không được Bing ghi nhận trên macOS, có thể chạy **Python/Selenium CLI** bên dưới. Người dùng đã xác nhận luồng CLI tăng bộ đếm Mobile `3/60 → 6/60 → 9/60` trên macOS với Edge `158.0.4370.61`; đây là phương án thay thế, chưa xác định nguyên nhân extension không được cộng điểm.
 
+## Chạy trên Windows (PC 90đ + Mobile 60đ, nhiều profile)
+
+Cần **Python 3.10+**, **Microsoft Edge** và kết nối Internet. Tại thư mục repo, bạn có thể double-click `run_windows.bat` hoặc chạy `run_windows.ps1` trong PowerShell (tự tạo venv Windows tại `%LOCALAPPDATA%\ms-rewards-venv` và cài `selenium`):
+
+```powershell
+# Chạy mặc định: cả PC và Mobile lần lượt cho 3 profile (1, 2, 3), nghỉ 3s mỗi lượt
+powershell -ExecutionPolicy Bypass -File ".\run_windows.ps1"
+
+# Nếu repo nằm trong WSL, có thể gọi trực tiếp theo đường dẫn UNC tương ứng:
+# powershell -ExecutionPolicy Bypass -File "\\wsl.localhost\<TenDistro>\duong\dan\ms-rewards-extension\run_windows.ps1"
+
+# Hoặc chạy riêng 1 profile / chỉ Mobile / chỉ PC
+powershell -ExecutionPolicy Bypass -File ".\run_windows.ps1" --mode both --profiles 1
+powershell -ExecutionPolicy Bypass -File ".\run_windows.ps1" --mode mobile --profiles 1 2 3
+```
+
+Mỗi profile trong `--profiles 1 2 3` được lưu tách biệt tại `%USERPROFILE%\.edge_rewards_profiles\profile_1`, `profile_2`, `profile_3` nên không xung đột với trình duyệt Edge bạn đang mở. Lần đầu chạy chỉ cần đăng nhập tài khoản Microsoft tương ứng 1 lần trên từng cửa sổ Edge mở ra.
+
+Nếu muốn dùng trực tiếp profile có sẵn của Edge (bắt buộc đóng hoàn toàn mọi cửa sổ và tiến trình nền của Edge trước khi chạy):
+
+```powershell
+python ms_rewards_farmer.py --mode both --profile "$env:LOCALAPPDATA\Microsoft\Edge\User Data" --profile-directory "Profile 1"
+```
+
 ## Chạy Mobile bằng Terminal trên macOS
 
 Cần **Python 3.10+**, **Microsoft Edge** và kết nối Internet. Tại thư mục repo:
